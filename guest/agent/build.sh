@@ -27,6 +27,6 @@ EOF
     echo "built $APP"
     sudo -n sh grant.sh "$APP" || echo "could not grant Screen Recording; allow FerryProbe in System Settings"
 fi
-swiftc -O -emit-library probe.swift -o libferry.dylib
+swiftc -O -emit-library agent.swift -o libferry.dylib
 codesign --force --sign - libferry.dylib
 echo "built $(pwd)/libferry.dylib"

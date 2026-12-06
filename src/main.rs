@@ -10,6 +10,7 @@
 //! Usage: ferry-proto <App Name> [--ssh HOST] [--vnc ADDR] [--no-ctrl-cmd] [--no-menubar]
 //!                    [--radius PX] [--popup-radius PX]
 
+mod capture;
 mod keymap;
 mod paint;
 mod rfb;
@@ -75,6 +76,7 @@ struct GuestWindow {
 enum Msg {
     Frame(Rect),
     Windows(Vec<GuestWindow>),
+    WindowFrame,
 }
 
 struct Opts {
@@ -85,6 +87,8 @@ struct Opts {
     menubar: bool,
     radius: u32,
     popup_radius: u32,
+    /// reims-vgpu's surface socket, for per-window frames; None draws windows from VNC alone.
+    surfaces: Option<String>,
 }
 
 fn parse_args() -> Result<Opts> {
@@ -97,6 +101,7 @@ fn parse_args() -> Result<Opts> {
         menubar: true,
         radius: 26,
         popup_radius: 12,
+        surfaces: std::env::var("XDG_RUNTIME_DIR").ok().map(|d| format!("{d}/coreferry-surfaces.sock")),
     };
     while let Some(a) = args.next() {
         match a.as_str() {
@@ -106,11 +111,13 @@ fn parse_args() -> Result<Opts> {
             "--no-menubar" => o.menubar = false,
             "--radius" => o.radius = args.next().context("--radius needs pixels")?.parse()?,
             "--popup-radius" => o.popup_radius = args.next().context("--popup-radius needs pixels")?.parse()?,
+            "--surfaces" => o.surfaces = Some(args.next().context("--surfaces needs a socket path")?),
+            "--no-capture" => o.surfaces = None,
             _ if o.app.is_empty() => o.app = a,
             _ => anyhow::bail!("unexpected argument {a:?}"),
         }
     }
-    anyhow::ensure!(!o.app.is_empty(), "usage: ferry-proto <App Name> [--ssh HOST] [--vnc ADDR] [--no-ctrl-cmd] [--no-menubar] [--radius PX] [--popup-radius PX]");
+    anyhow::ensure!(!o.app.is_empty(), "usage: ferry-proto <App Name> [--ssh HOST] [--vnc ADDR] [--no-ctrl-cmd] [--no-menubar] [--radius PX] [--popup-radius PX] [--surfaces SOCKET | --no-capture]");
     Ok(o)
 }
 
@@ -119,7 +126,7 @@ fn guest_spawn(ssh: &str, cmd: &str) {
     let _ = Command::new("ssh").args([ssh, cmd]).stdin(Stdio::null()).spawn();
 }
 
-fn shell_quote(s: &str) -> String {
+pub(crate) fn shell_quote(s: &str) -> String {
     format!("'{}'", s.replace('\'', r"'\''"))
 }
 
@@ -200,6 +207,8 @@ struct State {
 
     opts: Opts,
     fb: Arc<Mutex<Framebuffer>>,
+    /// The main window's own frames, where capture runs (`capture`).
+    window_frame: Arc<Mutex<Option<capture::WindowFrame>>>,
     input: rfb::Input,
     window_mask: CornerMask,
     popup_mask: CornerMask,
@@ -408,11 +417,20 @@ impl State {
         }
     }
 
+    /// Whether the main window draws from its own captured frames rather than the VNC screen.
+    fn main_captured(&self) -> bool {
+        let Some(m) = &self.main else { return false };
+        self.window_frame.lock().unwrap().as_ref().is_some_and(|f| {
+            f.window == m.guest.id && (f.fb.width as i32, f.fb.height as i32) == (m.guest.rect.w, m.guest.rect.h)
+        })
+    }
+
     fn on_frame(&mut self, damage: Rect) {
         let strip = self.strip_h();
+        let captured = self.main_captured();
         if let Some(m) = &self.main {
             let menubar_live = strip > 0 && self.app_frontmost && damage.y < strip;
-            if damage.intersects(&m.guest.rect) || menubar_live {
+            if (!captured && damage.intersects(&m.guest.rect)) || menubar_live {
                 self.mark_dirty(Target::Main);
             }
         }
@@ -454,6 +472,7 @@ impl State {
             return;
         }
         let strip = self.strip_h() as usize;
+        let main_id = self.main.as_ref().map(|m| m.guest.id);
         let guest_rect = match &t {
             Target::Main => self.main.as_ref().unwrap().guest.rect,
             Target::Popup(id) => self.popups[id].guest.rect,
@@ -497,7 +516,15 @@ impl State {
                     }
                     paint::round(px, w as usize, 0, 0, sw, strip, &self.strip_mask, [true, true, false, false]);
                 }
-                paint::blit(px, w as usize, 0, strip, &fb, g, Some(&self.window_mask), [true; 4]);
+                let captured = self.window_frame.lock().unwrap();
+                match captured.as_ref().filter(|f| {
+                    Some(f.window) == main_id && (f.fb.width as i32, f.fb.height as i32) == (g.w, g.h)
+                }) {
+                    // The window's own frame: whole, even where other guest windows cover it.
+                    Some(f) => paint::blit(px, w as usize, 0, strip, &f.fb, Rect { x: 0, y: 0, w: g.w, h: g.h },
+                                           Some(&self.window_mask), [true; 4]),
+                    None => paint::blit(px, w as usize, 0, strip, &fb, g, Some(&self.window_mask), [true; 4]),
+                }
             }
             Target::Popup(_) => {
                 let g = guest_rect;
@@ -757,6 +784,16 @@ fn main() -> Result<()> {
     })?;
     eprintln!("ferry: connected to the VM's display at {}", opts.vnc);
     guest_spawn(&opts.ssh, &format!("open -a {}", shell_quote(&opts.app)));
+    let window_frame = Arc::new(Mutex::new(None));
+    if let Some(socket) = &opts.surfaces {
+        let frame_tx = tx.clone();
+        match capture::start(&opts.ssh, &opts.app, socket, window_frame.clone(), move || {
+            let _ = frame_tx.send(Msg::WindowFrame);
+        }) {
+            Ok(()) => eprintln!("ferry: per-window frames from {socket}"),
+            Err(e) => eprintln!("ferry: no per-window frames ({e:#}); drawing from the VM's screen"),
+        }
+    }
     spawn_watcher(&opts.ssh, tx)?;
 
     let conn = Connection::connect_to_env().context("connecting to Wayland")?;
@@ -769,6 +806,7 @@ fn main() -> Result<()> {
             if let calloop::channel::Event::Msg(m) = ev {
                 match m {
                     Msg::Frame(r) => state.on_frame(r),
+                    Msg::WindowFrame => state.mark_dirty(Target::Main),
                     Msg::Windows(w) => {
                         let qh = state.qh.clone();
                         state.on_windows(&qh, w)
@@ -795,6 +833,7 @@ fn main() -> Result<()> {
         strip_mask: CornerMask::new(10),
         opts,
         fb,
+        window_frame,
         input,
         main: None,
         popups: HashMap::new(),

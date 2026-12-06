@@ -1,0 +1,208 @@
+diff --git a/crates/reims-vgpu/src/graphics.rs b/crates/reims-vgpu/src/graphics.rs
+index 50579543f..48eb71f6b 100644
+--- a/crates/reims-vgpu/src/graphics.rs
++++ b/crates/reims-vgpu/src/graphics.rs
+@@ -203,6 +203,7 @@ mod read;
+ mod rt_window;
+ mod sink;
+ mod slow_answers;
++mod surface_read;
+ mod summary;
+ mod trip;
+ #[cfg(any(target_os = "linux", windows))]
+@@ -1393,6 +1394,14 @@ impl<P: ApiPlatform> GraphicsDevice<P> {
+                     cursor: Arc::clone(&cursors[display]),
+                 }));
+             }
++            // CoreFerry: reads of single IOSurfaces by id, served where QEMU's environment names a
++            // socket (`surface_read`).
++            if let Ok(path) = std::env::var("REIMS_VGPU_SURFACE_SOCKET")
++                && !path.is_empty()
++            {
++                let reader = Arc::new(surface_read::SurfaceRead::new(&platform, &region, &control));
++                surface_read::serve(reader, &path);
++            }
+             #[cfg(test)]
+             let shown = first_shown.filter(|_| !windows.is_empty());
+             #[cfg(not(test))]
+diff --git a/crates/reims-vgpu/src/graphics/decode/mod.rs b/crates/reims-vgpu/src/graphics/decode/mod.rs
+index 89693c8df..ff405f111 100644
+--- a/crates/reims-vgpu/src/graphics/decode/mod.rs
++++ b/crates/reims-vgpu/src/graphics/decode/mod.rs
+@@ -5710,6 +5710,13 @@ impl<P: Platform> GraphicsDecoder<P> {
+                         entry.shown_view = (m.plane == 0).then(Arc::default);
+                         self.store(m.obj_id, entry);
+                         if m.plane == 0 {
++                            // CoreFerry: which IOSurfaces the host can name, for matching them
++                            // to guest windows (REIMS_VGPU_LOG=warn,coreferry=info).
++                            log::info!(
++                                target: "coreferry",
++                                "surface {} texture {:#x} {}x{}",
++                                m.iosurface_id, m.obj_id, m.desc.width, m.desc.height
++                            );
+                             let mut names = self.shared.surfaces.lock();
+                             names
+                                 .by_surface
+diff --git a/crates/reims-vgpu/src/graphics/read.rs b/crates/reims-vgpu/src/graphics/read.rs
+index c24db9fda..bda4d3d1c 100644
+--- a/crates/reims-vgpu/src/graphics/read.rs
++++ b/crates/reims-vgpu/src/graphics/read.rs
+@@ -139,7 +139,7 @@ impl<P: ApiPlatform> DisplayRead<P> {
+     }
+ 
+     /// [`Self::read`] at the mode's size `(width, height)`.
+-    fn read_at(&self, (width, height): (u32, u32), dst: &mut [u8]) -> Result<(), Error> {
++    pub(crate) fn read_at(&self, (width, height): (u32, u32), dst: &mut [u8]) -> Result<(), Error> {
+         let row = usize::try_from(width)
+             .ok()
+             .and_then(|w| w.checked_mul(4))
+diff --git a/crates/reims-vgpu/src/graphics/surface_read.rs b/crates/reims-vgpu/src/graphics/surface_read.rs
+new file mode 100644
+index 000000000..e9c3747b8
+--- /dev/null
++++ b/crates/reims-vgpu/src/graphics/surface_read.rs
+@@ -0,0 +1,144 @@
++//! [`SurfaceRead`]: one IOSurface's pixels, read back for the host by its global id (CoreFerry).
++//!
++//! **What a read draws.** The latest texture a guest process made over the surface's plane 0
++//! (`GraphicsDecoder::surface_present`, the one a present of the surface would show), drawn as the
++//! display draws a presented surface ([`super::sink::ScanoutDraw::encode_shown`]) into a BGRA8
++//! texture of the surface's own size, so 1:1, with no display colour: rows of `width * 4` bytes, B,
++//! G, R and A in memory. The draw is [`DisplayRead`]'s, over a [`Presented`] of the read's own that
++//! no display shows, which holds the surface's texture and its block only through the read.
++//!
++//! **When its pixels are whole.** A read waits for none of the guest's writers of the surface: a
++//! caller names a surface the guest has finished with, such as a ScreenCaptureKit frame, which
++//! macOS hands out once the GPU work that drew it has completed, so the host has run it.
++//!
++//! **Where it is served.** Where QEMU's environment sets `REIMS_VGPU_SURFACE_SOCKET` to a path,
++//! the device listens there on a Unix socket ([`serve`]). Each request is the surface's id, a
++//! little-endian u32; each answer is a status (0 read, 1 no such surface, 2 refused), the width and
++//! the height, three little-endian u32s, then, for a read, `width * height * 4` bytes of pixels.
++
++use std::io::{Read, Write};
++use std::os::unix::net::{UnixListener, UnixStream};
++use std::sync::{Arc, Weak};
++
++use reims_vgpu_graphics::region::Region;
++use reims_vgpu_vulkan::core::platform::os::clock::Clock as _;
++use reims_vgpu_vulkan::core::platform::resource::Texture as _;
++
++use super::read::DisplayRead;
++use super::{GraphicsControl, HeadlessScreen, Presented, Shown, headless_mode};
++use crate::entry;
++use crate::error::Error;
++use crate::platform::ApiPlatform;
++
++/// The largest surface a read takes, in either dimension.
++const MAX_SIDE: u32 = 16384;
++
++/// Reads of IOSurfaces by their global id (the module doc).
++pub(crate) struct SurfaceRead<P: ApiPlatform> {
++    /// The decoder's state while the device lives.
++    control: Weak<GraphicsControl<P>>,
++    /// The read's own presented surface, which no display shows.
++    presented: Arc<Presented<P>>,
++    /// The draw into the read's texture.
++    read: DisplayRead<P>,
++}
++
++impl<P: ApiPlatform> SurfaceRead<P> {
++    /// Reads over `control`'s decoder; nothing is made on the GPU until the first read.
++    pub(crate) fn new(
++        platform: &Arc<P>,
++        region: &Arc<Region>,
++        control: &Arc<GraphicsControl<P>>,
++    ) -> SurfaceRead<P> {
++        let clock = Arc::clone(platform);
++        let presented = Arc::new(Presented::new(Box::new(move || clock.clock().now_mono())));
++        let shown = Arc::new(Shown::default());
++        let screen = Arc::new(HeadlessScreen {
++            shown: Arc::clone(&shown),
++            mode: headless_mode(None),
++        });
++        let read = DisplayRead::new(platform, region, &shown, &presented, screen, 1);
++        SurfaceRead {
++            control: Arc::downgrade(control),
++            presented,
++            read,
++        }
++    }
++
++    /// Surface `id`'s pixels into `dst`, resized to `width * height * 4` bytes; its size.
++    /// [`Error::InvalidArgument`] where the decoder holds no texture over the surface (or the
++    /// device has ended); the draw's errors as [`DisplayRead`]'s.
++    pub(crate) fn read(&self, id: u32, dst: &mut Vec<u8>) -> Result<(u32, u32), Error> {
++        let control = self.control.upgrade().ok_or(Error::InvalidArgument)?;
++        let found = entry::run(|_| control.decoder().surface_present(id))
++            .ok_or(Error::InvalidArgument)?;
++        drop(control);
++        let width = u32::try_from(found.texture.width()).map_err(|_| Error::Metal)?;
++        let height = u32::try_from(found.texture.height()).map_err(|_| Error::Metal)?;
++        if !(1..=MAX_SIDE).contains(&width) || !(1..=MAX_SIDE).contains(&height) {
++            return Err(Error::Metal);
++        }
++        let shown = self
++            .presented
++            .hold(found.texture, found.view, found.span, found.queued);
++        drop(self.presented.swap(id, Some(shown)));
++        dst.resize(width as usize * height as usize * 4, 0);
++        let result = entry::run(|_| self.read.read_at((width, height), dst));
++        // The surface's texture and block are let go of at once: the guest may free it.
++        drop(self.presented.swap(0, None));
++        self.presented.let_go_of_retired("a surface read");
++        result.map(|()| (width, height))
++    }
++}
++
++/// Serves `reader` on the Unix socket at `path` (the module doc), each client on a thread of its
++/// own, for as long as the process lives.
++pub(crate) fn serve<P: ApiPlatform>(reader: Arc<SurfaceRead<P>>, path: &str) {
++    let _ = std::fs::remove_file(path);
++    let listener = match UnixListener::bind(path) {
++        Ok(listener) => listener,
++        Err(e) => {
++            log::warn!(target: "coreferry", "surface reads: cannot listen at {path}: {e}");
++            return;
++        }
++    };
++    log::info!(target: "coreferry", "surface reads served at {path}");
++    let spawned = std::thread::Builder::new()
++        .name("surface-reads".into())
++        .spawn(move || {
++            for stream in listener.incoming().flatten() {
++                let reader = Arc::clone(&reader);
++                let _ = std::thread::Builder::new()
++                    .name("surface-read".into())
++                    .spawn(move || client(&reader, stream));
++            }
++        });
++    if let Err(e) = spawned {
++        log::warn!(target: "coreferry", "surface reads: no thread: {e}");
++    }
++}
++
++/// Answers one client's requests until it closes.
++fn client<P: ApiPlatform>(reader: &SurfaceRead<P>, mut stream: UnixStream) {
++    let mut pixels = Vec::new();
++    let mut id = [0u8; 4];
++    while stream.read_exact(&mut id).is_ok() {
++        let id = u32::from_le_bytes(id);
++        let (status, (width, height)) = match reader.read(id, &mut pixels) {
++            Ok(size) => (0u32, size),
++            Err(Error::InvalidArgument) => (1, (0, 0)),
++            Err(e) => {
++                log::debug!(target: "coreferry", "surface {id}: read refused: {e:?}");
++                (2, (0, 0))
++            }
++        };
++        let mut head = [0u8; 12];
++        head[0..4].copy_from_slice(&status.to_le_bytes());
++        head[4..8].copy_from_slice(&width.to_le_bytes());
++        head[8..12].copy_from_slice(&height.to_le_bytes());
++        let body: &[u8] = if status == 0 { &pixels } else { &[] };
++        if stream.write_all(&head).and_then(|()| stream.write_all(body)).is_err() {
++            return;
++        }
++    }
++}
