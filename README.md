@@ -4,7 +4,8 @@ Run macOS apps from a VM as individual windows on the Linux desktop, in the spir
 x86-64 macOS 26 on QEMU/KVM with [reims-vgpu](https://github.com/steelbrain/reims-vgpu), which gives
 the guest hardware-accelerated Metal on the host's Vulkan GPU.
 
-This is an early prototype. Each run shows one app, each of its windows as a Linux window of its own.
+This is an early prototype. Each run of `ferry-proto` shows one app, each of its windows as a Linux
+window of its own; the CoreFerry app (below) starts and stops macOS and opens and closes apps.
 
 ## How it works today
 
@@ -34,7 +35,39 @@ This is an early prototype. Each run shows one app, each of its windows as a Lin
 - **Moving windows:** when macOS starts moving its window under a drag, the drag is handed to the
   compositor (`xdg_toplevel.move`).
 
-## Running
+## The CoreFerry app
+
+`coreferry` (in `app/`, GTK 4 and libadwaita) is the window that drives it all:
+- **macOS**: start it in its own window (`reims-ctl start`), or for apps alone with no desktop window
+  (`reims-ctl start --headless`); shut it down, or force it off.
+- **Apps**: the guest's apps with their icons, read over ssh while macOS runs (and remembered while it
+  is off). Open shows an app in Linux windows; with macOS off it boots macOS for apps alone first,
+  then opens the app. Each app runs as `coreferry-app-<App>.service`, a systemd user unit, so it lives
+  on when this window closes. Close closes its windows and quits it in macOS (the agent's `--quit`:
+  NSRunningApplication's terminate, the Dock's Quit, so no Automation prompt).
+- **Stats**: the VM's state, uptime, CPU (with a graph) and memory on Linux, its disk image; macOS's
+  version, load, free memory and disk, read every 3 s over one ssh session; the open apps.
+- **Settings** (Ctrl+,): Ctrl as ⌘, the menu bar in windows, corner radius, quitting apps when closed,
+  shutting an app-only macOS down when its last app closes, the VM, ssh host and reims-ctl path; and
+  the VM's CPUs, memory, resolution and audio (`reims-ctl set`, applied at its next start).
+
+It also takes `--start-desktop`, `--start-apps`, `--shut-down`, `--open APP` and `--close APP`, in a
+new instance or passed to the running one (the launcher's menu uses the first three).
+
+### AppImage
+
+```sh
+RUNTIME_FROM=~/AppImages/any-type2.AppImage sh scripts/build-appimage.sh   # or APPIMAGE_RUNTIME=runtime-x86_64
+```
+
+builds `dist/CoreFerry-x86_64.AppImage` (2 MB): `coreferry` and `ferry-proto`, with GTK 4 and
+libadwaita 1.6+ from the system. The AppImage runtime is either a file (`APPIMAGE_RUNTIME`, from
+AppImage/type2-runtime's releases) or copied out of another type-2 AppImage (`RUNTIME_FROM`), with
+that one's update and signature sections blanked (`scripts/appimage-runtime.py`). Run from an
+AppImage, `coreferry` copies `ferry-proto` to `~/.local/share/coreferry/bin`, as the AppImage's mount
+goes when its window closes while the apps it opened live on.
+
+## Running ferry-proto alone
 
 Requirements:
 - a reims-vgpu VM named `mac`, started with `-vnc 127.0.0.1:15` in its extra args

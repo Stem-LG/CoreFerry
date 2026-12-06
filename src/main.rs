@@ -332,6 +332,9 @@ struct State {
     last_windows: Option<(Vec<GuestWindow>, Vec<u64>)>,
     started: Instant,
     missing_since: Option<Instant>,
+    /// The app has shown a window since ferry started: until then it may still be launching
+    /// (slowly, on a guest that has just booted).
+    shown_any: bool,
     loop_handle: calloop::LoopHandle<'static, State>,
     /// Our app is the guest's frontmost, so the guest's menu bar shows its menus.
     app_frontmost: bool,
@@ -570,6 +573,7 @@ impl State {
                     window.set_app_id(desktop::app_id(&self.opts.app));
                     window.commit();
                     eprintln!("ferry: showing {} window {} at {:?}", next.app, next.id, next.rect);
+                    self.shown_any = true;
                     let content = self.subcompositor.create_subsurface(window.wl_surface().clone(), qh);
                     content.0.set_position(0, self.strip_h());
                     content.0.set_desync();
@@ -636,7 +640,8 @@ impl State {
         }
     }
 
-    /// The app shows no window: wait a moment for a new one (Mac apps run on with none), then exit.
+    /// The app shows no window: wait a moment for a new one (Mac apps run on with none), then exit;
+    /// a minute where it has shown none yet (it may be launching).
     fn on_no_windows(&mut self, hidden: &[u64]) {
         if self.tops.values().any(|m| m.minimized && hidden.contains(&m.guest.id)) {
             return; // minimized ones are still the app's windows
@@ -647,7 +652,8 @@ impl State {
         self.popups.clear();
         if self.missing_since.is_none() {
             self.missing_since = Some(Instant::now());
-            let timer = calloop::timer::Timer::from_duration(Duration::from_millis(1500));
+            let wait = if self.shown_any { Duration::from_millis(1500) } else { Duration::from_secs(60) };
+            let timer = calloop::timer::Timer::from_duration(wait);
             let _ = self.loop_handle.insert_source(timer, |_, _, st: &mut State| {
                 if st.tops.is_empty() && st.missing_since.is_some() {
                     st.exit = true;
@@ -1767,6 +1773,7 @@ fn main() -> Result<()> {
         last_windows: None,
         started: Instant::now(),
         missing_since: None,
+        shown_any: false,
         loop_handle: event_loop.handle(),
         app_frontmost: false,
         menubar_mode: false,

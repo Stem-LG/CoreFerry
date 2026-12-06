@@ -1,0 +1,12 @@
+[package]
+name = "coreferry"
+version = "0.1.0"
+edition = "2024"
+description = "Run macOS, or single Mac apps, as Linux windows"
+
+[dependencies]
+adw = { package = "libadwaita", version = "0.9.2", features = ["v1_6"] }
+gtk = { package = "gtk4", version = "0.11.5", features = ["v4_14"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+libc = "0.2"

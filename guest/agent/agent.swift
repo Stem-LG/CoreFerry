@@ -602,10 +602,16 @@ public func ferryMain(_ argc: Int32, _ argv: UnsafeMutablePointer<UnsafeMutableP
         if args.first == "--stream", args.count >= 2 {
             let commands = args.firstIndex(of: "--commands").flatMap { $0 + 1 < args.count ? args[$0 + 1] : nil }
             await streamApp(args[1], commands: commands)
+        } else if args.first == "--quit", args.count >= 2 {
+            // Asks the app to quit as the Dock's Quit does (it may ask to save first): no Apple
+            // Event, so no Automation prompt.
+            for a in NSWorkspace.shared.runningApplications where a.localizedName == args[1] {
+                a.terminate()
+            }
         } else if let app = args.first {
             await probe(app, seconds: args.count >= 2 ? Double(args[1]) ?? 5 : 5)
         } else {
-            say("usage: --stream <App Name> | <App Name> [seconds]")
+            say("usage: --stream <App Name> | --quit <App Name> | <App Name> [seconds]")
             exit(2)
         }
         exit(0)

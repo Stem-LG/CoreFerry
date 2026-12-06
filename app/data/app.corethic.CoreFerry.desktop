@@ -1,0 +1,22 @@
+[Desktop Entry]
+Type=Application
+Name=CoreFerry
+Comment=Run macOS, or single Mac apps, as Linux windows
+Exec=coreferry
+Icon=app.corethic.CoreFerry
+Categories=System;Emulator;
+Keywords=mac;macos;vm;virtual machine;apps;
+StartupNotify=true
+Actions=start-desktop;start-apps;shut-down;
+
+[Desktop Action start-desktop]
+Name=Start macOS
+Exec=coreferry --start-desktop
+
+[Desktop Action start-apps]
+Name=Start macOS for Apps Only
+Exec=coreferry --start-apps
+
+[Desktop Action shut-down]
+Name=Shut Down macOS
+Exec=coreferry --shut-down

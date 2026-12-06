@@ -1,0 +1,26 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="128" height="128" viewBox="0 0 128 128">
+  <defs>
+    <linearGradient id="sky" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0" stop-color="#62a0ea"/>
+      <stop offset="1" stop-color="#1c71d8"/>
+    </linearGradient>
+    <linearGradient id="sea" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0" stop-color="#1a5fb4"/>
+      <stop offset="1" stop-color="#143f7a"/>
+    </linearGradient>
+  </defs>
+  <rect x="8" y="8" width="112" height="112" rx="26" fill="url(#sky)"/>
+  <path d="M8 84 H120 V94 A26 26 0 0 1 94 120 H34 A26 26 0 0 1 8 94 Z" fill="url(#sea)"/>
+  <!-- the ferry: a hull carrying a window -->
+  <path d="M26 74 H102 L92 90 H36 Z" fill="#f6f5f4"/>
+  <rect x="40" y="36" width="48" height="34" rx="6" fill="#ffffff"/>
+  <rect x="40" y="36" width="48" height="9" rx="6" fill="#deddda"/>
+  <rect x="40" y="41" width="48" height="4" fill="#deddda"/>
+  <circle cx="47" cy="40.5" r="2" fill="#ed333b"/>
+  <circle cx="53" cy="40.5" r="2" fill="#f6d32d"/>
+  <circle cx="59" cy="40.5" r="2" fill="#57e389"/>
+  <rect x="46" y="50" width="22" height="3" rx="1.5" fill="#9a9996"/>
+  <rect x="46" y="57" width="34" height="3" rx="1.5" fill="#c0bfbc"/>
+  <rect x="46" y="63" width="28" height="3" rx="1.5" fill="#c0bfbc"/>
+  <path d="M20 100 q8 -5 16 0 t16 0 t16 0 t16 0 t16 0 t16 0" fill="none" stroke="#99c1f1" stroke-width="3" stroke-linecap="round" opacity="0.7"/>
+</svg>
