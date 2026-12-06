@@ -1,0 +1,32 @@
+diff --git a/ui/vnc.c b/ui/vnc.c
+index 10acb3e..3bf13ad 100644
+--- a/ui/vnc.c
++++ b/ui/vnc.c
+@@ -58,7 +58,26 @@
+ #include "io/dns-resolver.h"
+ #include "monitor/monitor.h"
+ 
+-#define VNC_REFRESH_INTERVAL_BASE GUI_REFRESH_INTERVAL_DEFAULT
++/*
++ * CoreFerry: the VNC display's fastest refresh, in ms. QEMU_VNC_REFRESH_MS
++ * overrides GUI_REFRESH_INTERVAL_DEFAULT (30 ms, about 33 fps), so a client
++ * showing a guest's windows can follow a 60 Hz or faster guest display.
++ */
++static int vnc_refresh_interval_base(void)
++{
++    static int base;
++
++    if (!base) {
++        const char *ms = g_getenv("QEMU_VNC_REFRESH_MS");
++        int v = ms ? atoi(ms) : 0;
++
++        base = v >= 1 && v <= GUI_REFRESH_INTERVAL_DEFAULT
++               ? v : GUI_REFRESH_INTERVAL_DEFAULT;
++    }
++    return base;
++}
++
++#define VNC_REFRESH_INTERVAL_BASE vnc_refresh_interval_base()
+ #define VNC_REFRESH_INTERVAL_INC  50
+ #define VNC_REFRESH_INTERVAL_MAX  GUI_REFRESH_INTERVAL_IDLE
+ static const struct timeval VNC_REFRESH_STATS = { 0, 500000 };
