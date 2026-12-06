@@ -263,6 +263,9 @@ fn path_str(path: &[usize]) -> String {
     path.iter().map(|i| i.to_string()).collect::<Vec<_>>().join(".")
 }
 
+/// How long a pop-over keeps its size before it shows: its opening animation is over.
+const POPOVER_SETTLE: Duration = Duration::from_millis(80);
+
 /// The guest's window layer of menus (kCGPopUpMenuWindowLevel): context menus among them.
 const MENU_LAYER: i64 = 101;
 
@@ -331,6 +334,9 @@ struct State {
     /// The last window list, to class it again when the agent's list comes.
     last_windows: Option<(Vec<GuestWindow>, Vec<u64>)>,
     started: Instant,
+    /// Each pop-over's rect and since when it has had it: one still growing (its opening
+    /// animation, whose frames show a cut of it) is not shown yet.
+    settled: HashMap<u64, (Rect, Instant)>,
     missing_since: Option<Instant>,
     loop_handle: calloop::LoopHandle<'static, State>,
     /// Our app is the guest's frontmost, so the guest's menu bar shows its menus.
@@ -620,13 +626,39 @@ impl State {
                 }
             }
         }
+        // A pop-over opens growing from small; it shows once it has kept its size a moment.
+        let mut unsettled = false;
+        for (w, _) in &wanted {
+            let e = self.settled.entry(w.id).or_insert((w.rect, Instant::now()));
+            if e.0 != w.rect {
+                *e = (w.rect, Instant::now());
+            }
+        }
+        self.settled.retain(|id, _| wanted.iter().any(|(w, _)| w.id == *id));
         for (w, parent) in wanted {
+            let popover = w.layer == 0 && self.is_real(&w) == Some(false);
+            if popover && !self.popups.contains_key(&w.id) && self.settled[&w.id].1.elapsed() < POPOVER_SETTLE {
+                unsettled = true;
+                continue;
+            }
             if !self.popups.contains_key(&w.id) && self.tops.get(&parent).is_some_and(|m| m.p.configured) {
                 if let Some(p) = self.make_popup(qh, w.clone(), parent) {
                     self.popups.insert(w.id, p);
                 }
             }
         }
+        if unsettled {
+            self.reclass_after(POPOVER_SETTLE);
+        }
+    }
+
+    /// Classes the windows again once a pop-over may have settled.
+    fn reclass_after(&mut self, after: Duration) {
+        let timer = calloop::timer::Timer::from_duration(after);
+        let _ = self.loop_handle.insert_source(timer, |_, _, st: &mut State| {
+            st.reclass();
+            calloop::timer::TimeoutAction::Drop
+        });
     }
 
     /// The app shows no window: wait a moment for a new one (Mac apps run on with none), then exit.
@@ -1751,6 +1783,7 @@ fn main() -> Result<()> {
         first_seen: HashMap::new(),
         last_windows: None,
         started: Instant::now(),
+        settled: HashMap::new(),
         missing_since: None,
         loop_handle: event_loop.handle(),
         app_frontmost: false,
