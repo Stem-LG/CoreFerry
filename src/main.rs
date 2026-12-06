@@ -263,9 +263,6 @@ fn path_str(path: &[usize]) -> String {
     path.iter().map(|i| i.to_string()).collect::<Vec<_>>().join(".")
 }
 
-/// How long a pop-over keeps its size before it shows: its opening animation is over.
-const POPOVER_SETTLE: Duration = Duration::from_millis(80);
-
 /// The guest's window layer of menus (kCGPopUpMenuWindowLevel): context menus among them.
 const MENU_LAYER: i64 = 101;
 
@@ -334,9 +331,6 @@ struct State {
     /// The last window list, to class it again when the agent's list comes.
     last_windows: Option<(Vec<GuestWindow>, Vec<u64>)>,
     started: Instant,
-    /// Each pop-over's rect and since when it has had it: one still growing (its opening
-    /// animation, whose frames show a cut of it) is not shown yet.
-    settled: HashMap<u64, (Rect, Instant)>,
     missing_since: Option<Instant>,
     loop_handle: calloop::LoopHandle<'static, State>,
     /// Our app is the guest's frontmost, so the guest's menu bar shows its menus.
@@ -454,7 +448,14 @@ impl State {
             return Some(true);
         }
         let young = self.first_seen.get(&w.id).is_some_and(|t| t.elapsed() < Duration::from_millis(250));
-        (!young).then_some(false)
+        // A new window small beside the window it lies over is that window's pop-over: it shows
+        // at once, as the window's own frames already show it (until the agent leaves it out of
+        // them) cut at the window's edge. Should the agent tell of it as a real window, it becomes
+        // a toplevel.
+        let area = |r: &Rect| r.w as i64 * r.h as i64;
+        let popover = w.layer == 0
+            && self.tops.values().any(|t| t.guest.rect.intersects(&w.rect) && area(&w.rect) * 5 <= area(&t.guest.rect) * 2);
+        (!young || popover).then_some(false)
     }
 
     fn on_windows(&mut self, qh: &QueueHandle<Self>, wins: Vec<GuestWindow>, hidden: Vec<u64>) {
@@ -626,39 +627,13 @@ impl State {
                 }
             }
         }
-        // A pop-over opens growing from small; it shows once it has kept its size a moment.
-        let mut unsettled = false;
-        for (w, _) in &wanted {
-            let e = self.settled.entry(w.id).or_insert((w.rect, Instant::now()));
-            if e.0 != w.rect {
-                *e = (w.rect, Instant::now());
-            }
-        }
-        self.settled.retain(|id, _| wanted.iter().any(|(w, _)| w.id == *id));
         for (w, parent) in wanted {
-            let popover = w.layer == 0 && self.is_real(&w) == Some(false);
-            if popover && !self.popups.contains_key(&w.id) && self.settled[&w.id].1.elapsed() < POPOVER_SETTLE {
-                unsettled = true;
-                continue;
-            }
             if !self.popups.contains_key(&w.id) && self.tops.get(&parent).is_some_and(|m| m.p.configured) {
                 if let Some(p) = self.make_popup(qh, w.clone(), parent) {
                     self.popups.insert(w.id, p);
                 }
             }
         }
-        if unsettled {
-            self.reclass_after(POPOVER_SETTLE);
-        }
-    }
-
-    /// Classes the windows again once a pop-over may have settled.
-    fn reclass_after(&mut self, after: Duration) {
-        let timer = calloop::timer::Timer::from_duration(after);
-        let _ = self.loop_handle.insert_source(timer, |_, _, st: &mut State| {
-            st.reclass();
-            calloop::timer::TimeoutAction::Drop
-        });
     }
 
     /// The app shows no window: wait a moment for a new one (Mac apps run on with none), then exit.
@@ -896,9 +871,9 @@ impl State {
             return;
         }
         let strip = self.strip_h() as usize;
-        let (guest_id, guest_rect) = match &t {
-            Target::Top(id) => (*id, self.tops[id].guest.rect),
-            Target::Popup(id) => (*id, self.popups[id].guest.rect),
+        let (guest_id, guest_rect, guest_layer) = match &t {
+            Target::Top(id) => (*id, self.tops[id].guest.rect, self.tops[id].guest.layer),
+            Target::Popup(id) => (*id, self.popups[id].guest.rect, self.popups[id].guest.layer),
         };
         // The window's own captured frame, where there is one of its size: whole, even where other
         // guest windows cover it.
@@ -923,7 +898,11 @@ impl State {
         // A new window whose capture has not sent its first frame yet: a popup shows nothing
         // until it does, a toplevel only its menu strip; a redraw is set for the grace's end.
         let born = self.present_mut(t).and_then(|p| p.born);
+        // A pop-over (a popup of the window layer) draws from the screen meanwhile: the window's
+        // own frames already show it, cut at the window's edge.
+        let popover = matches!(t, Target::Popup(_)) && guest_layer == 0;
         let waiting = self.capture.is_some()
+            && !popover
             && own.is_none()
             && !on_dma
             && born.is_some_and(|b| b.elapsed() < CAPTURE_GRACE);
@@ -1505,7 +1484,11 @@ impl WindowHandler for State {
 }
 
 impl PopupHandler for State {
-    fn configure(&mut self, _: &Connection, _: &QueueHandle<Self>, popup: &Popup, _: PopupConfigure) {
+    fn configure(&mut self, _: &Connection, _: &QueueHandle<Self>, popup: &Popup, cfg: PopupConfigure) {
+        if std::env::var_os("FERRY_DEBUG").is_some() {
+            let id = self.popups.iter().find(|(_, p)| &p.popup == popup).map(|(id, p)| (*id, p.guest.rect));
+            eprintln!("ferry: popup {id:?} configured at {:?} size {}x{}", cfg.position, cfg.width, cfg.height);
+        }
         if let Some(level) = self.open_menus.iter().position(|m| &m.popup == popup) {
             self.open_menus[level].configured = true;
             self.draw_menu(level);
@@ -1783,7 +1766,6 @@ fn main() -> Result<()> {
         first_seen: HashMap::new(),
         last_windows: None,
         started: Instant::now(),
-        settled: HashMap::new(),
         missing_since: None,
         loop_handle: event_loop.handle(),
         app_frontmost: false,

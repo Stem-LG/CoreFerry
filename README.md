@@ -18,8 +18,10 @@ This is an early prototype. Each run shows one app, each of its windows as a Lin
     closing one closes the Mac window (the agent, below)
   - its menus, pop-overs and sheets become xdg popups of the window they belong to, so they can
     extend past it. The window server lists a pop-over (Safari's Downloads) as a normal window;
-    the agent tells which windows are real (Accessibility lists only those), and a popup that
-    grows or moves (a pop-over opening) is moved in place rather than made again
+    the agent tells which windows are real (Accessibility lists only those). A new window small
+    beside the one it lies over shows as a pop-over at once, drawn from the screen until its own
+    frames come (the window's frames show it, cut at its edge, until the agent leaves it out of
+    them), and a popup that grows or moves (a pop-over opening) is moved in place
   - the app's menu bar becomes a native menu bar above each window (`src/menu.rs`): the agent reads
     the app's menus through Accessibility (titles, shortcuts, checkmarks, submenus, enabled state),
     CoreFerry draws them in the desktop's font and colour scheme, and picking an item has the agent
