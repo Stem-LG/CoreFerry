@@ -1,10 +1,11 @@
-//! CoreFerry prototype: shows one macOS app from the VM as its own Wayland window.
+//! CoreFerry prototype: shows one macOS app from the VM as Wayland windows of its own.
 //!
-//! Frames: QEMU's VNC server (reims-vgpu reads each display back into QEMU's console).
+//! Frames: each window's own, captured in the guest (`capture`), else QEMU's VNC server
+//! (reims-vgpu reads each display back into QEMU's console).
 //! Geometry: guest/windows.js, run inside macOS over ssh, streams the on-screen windows.
-//! The app's main window becomes an xdg toplevel with rounded, transparent corners; its menus and
-//! pop-overs (windows on higher layers owned by the same process) become xdg popups, which may
-//! extend past the window; the app's part of the macOS menu bar is attached above the window.
+//! Each of the app's normal windows becomes an xdg toplevel; its menus, pop-overs and sheets
+//! become xdg popups of the window they belong to, which may extend past it; the app's part of the
+//! macOS menu bar is attached above each window.
 //! Input: pointer and raw scancodes go back over VNC, mapped to guest screen coordinates.
 //!
 //! Usage: ferry-proto <App Name> [--ssh HOST] [--vnc ADDR] [--no-ctrl-cmd] [--no-menubar]
@@ -180,6 +181,11 @@ fn spawn_watcher(ssh: &str, app: &str, tx: calloop::channel::Sender<Msg>) -> Res
     Ok(())
 }
 
+/// Whether `r` lies whole within `outer`.
+fn inside(r: &Rect, outer: &Rect) -> bool {
+    r.x >= outer.x && r.y >= outer.y && r.x + r.w <= outer.x + outer.w && r.y + r.h <= outer.y + outer.h
+}
+
 /// What one Wayland surface needs for presenting: its buffer and frame pacing.
 #[derive(Default)]
 struct Present {
@@ -190,12 +196,15 @@ struct Present {
     dirty: bool,
 }
 
-struct MainWin {
+/// One of the app's normal windows, as an xdg toplevel.
+struct TopWin {
     window: Window,
     p: Present,
     guest: GuestWindow,
     /// The Mac window's own frames, as dma-bufs, on a subsurface below the menu strip.
     content: (wl_subsurface::WlSubsurface, wl_surface::WlSurface),
+    /// The Mac window is minimized, and so is this one.
+    minimized: bool,
 }
 
 /// A guest window's dma-buf frames on Wayland (`capture::Frame::DmaBuf`).
@@ -218,10 +227,14 @@ struct PopupWin {
     popup: Popup,
     p: Present,
     guest: GuestWindow,
+    /// The guest id of the toplevel it hangs from.
+    parent: u64,
 }
 
+/// A surface we draw: a toplevel or a popup, by its guest window's id.
+#[derive(Clone, Copy, PartialEq)]
 enum Target {
-    Main,
+    Top(u64),
     Popup(u64),
 }
 
@@ -254,12 +267,12 @@ struct State {
     popup_mask: CornerMask,
     strip_mask: CornerMask,
 
-    main: Option<MainWin>,
+    tops: HashMap<u64, TopWin>,
     popups: HashMap<u64, PopupWin>,
+    /// The toplevel that last had the keyboard: the open menus of the menu bar hang from it.
+    focused_top: Option<u64>,
     missing_since: Option<Instant>,
     loop_handle: calloop::LoopHandle<'static, State>,
-    /// The main window is minimized in macOS, and so on Linux.
-    minimized: bool,
     /// Our app is the guest's frontmost, so the guest's menu bar shows its menus.
     app_frontmost: bool,
     /// The open menus hang from the guest's menu bar (so from our menu strip).
@@ -274,11 +287,12 @@ struct State {
     pointer: Option<ThemedPointer>,
     focused: bool,
     buttons: u8,
-    /// While a button is held on the main window: the guest window's origin at the press, which
+    /// While a button is held on a toplevel: which, its guest window's origin at the press, which
     /// maps the pointer until release (so a guest-side move can't feed back into the mapping),
     /// and the press's serial, for handing a move over to the compositor.
-    press: Option<((i32, i32), u32)>,
-    last_pos: (f64, f64),
+    press: Option<(u64, (i32, i32), u32)>,
+    /// The pointer's last place on a toplevel.
+    last_pos: (u64, f64, f64),
     held_keys: HashSet<u32>,
     scroll_acc: (f64, f64),
     exit: bool,
@@ -289,24 +303,32 @@ impl State {
         if self.opts.menubar { MENUBAR_H } else { 0 }
     }
 
-    /// The main surface's size: the menu strip on top, the Mac window below it.
-    fn main_size(&self) -> Option<(u32, u32)> {
-        let g = &self.main.as_ref()?.guest.rect;
+    /// A toplevel's size: the menu strip on top, the Mac window below it.
+    fn top_size(&self, id: u64) -> Option<(u32, u32)> {
+        let g = &self.tops.get(&id)?.guest.rect;
         let w = if self.opts.menubar { g.w.max(self.menu_w as i32) } else { g.w };
         Some((w as u32, (g.h + self.strip_h()) as u32))
+    }
+
+    /// The `Present` of a surface we draw.
+    fn present_mut(&mut self, t: Target) -> Option<&mut Present> {
+        match t {
+            Target::Top(id) => self.tops.get_mut(&id).map(|m| &mut m.p),
+            Target::Popup(id) => self.popups.get_mut(&id).map(|p| &mut p.p),
+        }
     }
 
     /// Maps a point on one of our surfaces to the guest's screen, or None where it shows nothing.
     fn to_guest(&self, target: &Target, x: f64, y: f64) -> Option<(i32, i32)> {
         let (x, y) = (x.floor() as i32, y.floor() as i32);
         match target {
-            Target::Main => {
-                let g = &self.main.as_ref()?.guest.rect;
+            Target::Top(id) => {
+                let g = &self.tops.get(id)?.guest.rect;
                 if y < self.strip_h() {
                     return Some((x, y)); // the menu strip is the guest's menu bar from x = 0
                 }
                 let wy = y - self.strip_h();
-                let (ox, oy) = self.press.map_or((g.x, g.y), |(o, _)| o);
+                let (ox, oy) = self.press.filter(|(t, _, _)| t == id).map_or((g.x, g.y), |(_, o, _)| o);
                 (x < g.w).then_some((ox + x, oy + wy))
             }
             Target::Popup(id) => {
@@ -317,14 +339,19 @@ impl State {
     }
 
     fn target_of(&self, s: &wl_surface::WlSurface) -> Option<Target> {
-        if self.main.as_ref().is_some_and(|m| m.window.wl_surface() == s || &m.content.1 == s) {
-            return Some(Target::Main);
+        if let Some((id, _)) = self.tops.iter().find(|(_, m)| m.window.wl_surface() == s || &m.content.1 == s) {
+            return Some(Target::Top(*id));
         }
         self.popups.iter().find(|(_, p)| p.popup.wl_surface() == s).map(|(id, _)| Target::Popup(*id))
     }
 
-    fn activate_in_guest(&self) {
-        guest_spawn(&self.opts.ssh, &format!("open -a {}", shell_quote(&self.opts.app)));
+    /// Makes guest window `id` the app's key window and the app the guest's active one, as our
+    /// toplevel showing it took the keyboard.
+    fn activate_in_guest(&self, id: u64) {
+        match &self.capture {
+            Some(c) => c.raise(id),
+            None => guest_spawn(&self.opts.ssh, &format!("open -a {}", shell_quote(&self.opts.app))),
+        }
     }
 
     fn release_all_keys(&mut self) {
@@ -334,44 +361,60 @@ impl State {
     }
 
     fn on_windows(&mut self, qh: &QueueHandle<Self>, wins: Vec<GuestWindow>, hidden: Vec<u64>) {
-        // The window was minimized in macOS (its minimize button): minimize the Linux window and
-        // keep it; focusing it again activates the app, which brings the window back.
-        if let Some(m) = &mut self.main {
-            if !wins.iter().any(|w| w.id == m.guest.id) && hidden.contains(&m.guest.id) {
-                if !self.minimized {
-                    self.minimized = true;
-                    m.window.set_minimized();
-                    self.popups.clear();
-                }
-                return;
+        // The app's process: its windows' (the app's own name may also own helper processes).
+        let Some(pid) = wins
+            .iter()
+            .find(|w| w.layer == 0 && w.app == self.opts.app)
+            .or_else(|| wins.iter().find(|w| w.app == self.opts.app))
+            .map(|w| w.pid)
+            .or_else(|| self.tops.values().next().map(|m| m.guest.pid))
+        else {
+            return self.on_no_windows(&hidden);
+        };
+        let ours: Vec<&GuestWindow> = wins.iter().filter(|w| w.pid == pid).collect();
+        // The app's normal windows. A sheet is one too, but it hangs centred from the top of the
+        // window it belongs to: it becomes a popup of that window.
+        let normal: Vec<&GuestWindow> =
+            ours.iter().copied().filter(|w| w.layer == 0 && w.rect.w > 40 && w.rect.h > 40).collect();
+        let sheet_of = |c: &GuestWindow| {
+            normal
+                .iter()
+                .find(|p| {
+                    p.id != c.id
+                        && inside(&c.rect, &p.rect)
+                        && (2 * c.rect.x + c.rect.w - 2 * p.rect.x - p.rect.w).abs() <= 4
+                        && c.rect.y - p.rect.y < 140
+                })
+                .map(|p| p.id)
+        };
+        let top_wins: Vec<GuestWindow> = normal.iter().filter(|w| sheet_of(w).is_none()).map(|w| (*w).clone()).collect();
+
+        // Minimized in macOS (its minimize button): minimize the Linux window and keep it; its
+        // focus raises the Mac window again.
+        for (id, m) in self.tops.iter_mut() {
+            if hidden.contains(id) && !top_wins.iter().any(|w| w.id == *id) && !m.minimized {
+                m.minimized = true;
+                m.window.set_minimized();
             }
         }
-        self.minimized = false;
-        // The main window: the one we track if it's still there, else the app's frontmost.
-        let tracked_id = self.main.as_ref().map(|m| m.guest.id);
-        let next = wins
-            .iter()
-            .find(|w| Some(w.id) == tracked_id)
-            .or_else(|| wins.iter().find(|w| w.layer == 0 && w.app == self.opts.app))
-            .cloned();
-        let Some(next) = next else {
-            if self.main.is_some() {
-                // The window closed (the app may still run, as Mac apps do with no windows):
-                // take the Linux window down now, and exit unless a new window shows up soon.
-                eprintln!("ferry: {}'s window closed", self.opts.app);
-                self.popups.clear();
-                self.main = None;
-                self.missing_since = Some(Instant::now());
-                let timer = calloop::timer::Timer::from_duration(Duration::from_millis(1500));
-                let _ = self.loop_handle.insert_source(timer, |_, _, st: &mut State| {
-                    if st.main.is_none() && st.missing_since.is_some() {
-                        st.exit = true;
-                    }
-                    calloop::timer::TimeoutAction::Drop
-                });
+        // Gone: the window closed (or went to another Space).
+        let gone: Vec<u64> = self
+            .tops
+            .keys()
+            .filter(|id| !top_wins.iter().any(|w| w.id == **id) && !hidden.contains(id))
+            .copied()
+            .collect();
+        for id in gone {
+            eprintln!("ferry: {}'s window {id} closed", self.opts.app);
+            self.tops.remove(&id);
+            self.popups.retain(|_, p| p.parent != id);
+            if self.focused_top == Some(id) {
+                self.focused_top = None;
             }
-            return;
-        };
+        }
+        if top_wins.is_empty() {
+            return self.on_no_windows(&hidden);
+        }
         self.missing_since = None;
         self.window_frames.lock().unwrap().retain(|id, _| wins.iter().any(|w| w.id == *id));
         let gone: Vec<u64> = self.dma.keys().filter(|id| !wins.iter().any(|w| w.id == **id)).copied().collect();
@@ -381,76 +424,103 @@ impl State {
                 buffer.destroy();
             }
         }
-        self.app_frontmost = wins.iter().find(|w| w.layer == 0).is_some_and(|w| w.pid == next.pid);
+        self.app_frontmost = wins.iter().find(|w| w.layer == 0).is_some_and(|w| w.pid == pid);
 
-        match &mut self.main {
-            Some(m) if m.guest.id == next.id => {
-                if m.guest.rect != next.rect {
-                    let (old, new) = (m.guest.rect, next.rect);
-                    m.guest = next.clone();
-                    // macOS started moving its window under a held left button (a drag on its
-                    // title bar or any other draggable background): move the Linux window instead.
-                    let moved = (old.x, old.y) != (new.x, new.y) && (old.w, old.h) == (new.w, new.h);
-                    if moved && self.buttons & 1 != 0 {
-                        if let Some((_, serial)) = self.press {
-                            self.hand_off_move(serial);
+        for next in &top_wins {
+            match self.tops.get_mut(&next.id) {
+                Some(m) => {
+                    m.minimized = false;
+                    if m.guest.rect != next.rect {
+                        let (old, new) = (m.guest.rect, next.rect);
+                        m.guest = next.clone();
+                        // macOS started moving its window under a held left button (a drag on its
+                        // title bar or any other draggable background): move the Linux window
+                        // instead.
+                        let moved = (old.x, old.y) != (new.x, new.y) && (old.w, old.h) == (new.w, new.h);
+                        if moved && self.buttons & 1 != 0 {
+                            if let Some((top, _, serial)) = self.press.filter(|(t, _, _)| *t == next.id) {
+                                self.hand_off_move(top, serial);
+                            }
                         }
+                        self.mark_dirty(Target::Top(next.id));
                     }
-                    self.mark_dirty(Target::Main);
                 }
-            }
-            Some(m) => {
-                eprintln!("ferry: following {} window {} at {:?}", next.app, next.id, next.rect);
-                m.guest = next.clone();
-                self.popups.clear();
-                self.mark_dirty(Target::Main);
-            }
-            None => {
-                let surface = self.compositor.create_surface(qh);
-                let window = self.xdg_shell.create_window(surface, WindowDecorations::RequestClient, qh);
-                window.set_title(self.opts.app.clone());
-                window.set_app_id(desktop::app_id(&self.opts.app));
-                window.commit();
-                eprintln!("ferry: showing {} window {} at {:?}", next.app, next.id, next.rect);
-                let content = self.subcompositor.create_subsurface(window.wl_surface().clone(), qh);
-                content.0.set_position(0, self.strip_h());
-                content.0.set_desync();
-                self.main = Some(MainWin { window, p: Present::default(), guest: next.clone(), content });
+                None => {
+                    let surface = self.compositor.create_surface(qh);
+                    let window = self.xdg_shell.create_window(surface, WindowDecorations::RequestClient, qh);
+                    window.set_title(self.opts.app.clone());
+                    window.set_app_id(desktop::app_id(&self.opts.app));
+                    window.commit();
+                    eprintln!("ferry: showing {} window {} at {:?}", next.app, next.id, next.rect);
+                    let content = self.subcompositor.create_subsurface(window.wl_surface().clone(), qh);
+                    content.0.set_position(0, self.strip_h());
+                    content.0.set_desync();
+                    self.tops.insert(
+                        next.id,
+                        TopWin { window, p: Present::default(), guest: next.clone(), content, minimized: false },
+                    );
+                }
             }
         }
 
-        // Popups: the app's other windows (menus, pop-overs, tooltips, dialogs), except
-        // layer-0 windows already inside the main window's crop (sheets).
-        let main_rect = next.rect;
-        let inside = |r: &Rect| {
-            r.x >= main_rect.x && r.y >= main_rect.y && r.x + r.w <= main_rect.x + main_rect.w
-                && r.y + r.h <= main_rect.y + main_rect.h
-        };
-        let wanted: Vec<GuestWindow> = wins
-            .into_iter()
-            .filter(|w| w.pid == next.pid && w.id != next.id && !(w.layer == 0 && inside(&w.rect)))
-            .collect();
-        let main_ready = self.main.as_ref().is_some_and(|m| m.p.configured);
+        // Popups: the app's other windows (menus, pop-overs, tooltips, sheets), each hanging from
+        // the toplevel it belongs to.
         // A menu hanging from the menu bar means the open menus belong to the menu strip.
-        self.menubar_mode = self.opts.menubar
-            && wanted.iter().any(|w| w.layer > 0 && w.rect.y <= MENUBAR_H + 2);
-        self.popups.retain(|id, p| wanted.iter().any(|w| w.id == *id && w.rect == p.guest.rect));
-        if main_ready {
-            for w in wanted {
-                if !self.popups.contains_key(&w.id) {
-                    if let Some(p) = self.make_popup(qh, w.clone()) {
-                        self.popups.insert(w.id, p);
-                    }
+        self.menubar_mode =
+            self.opts.menubar && ours.iter().any(|w| w.layer > 0 && w.rect.y <= MENUBAR_H + 2);
+        let front_top = self.focused_top.filter(|id| self.tops.contains_key(id)).unwrap_or(top_wins[0].id);
+        let wanted: Vec<(GuestWindow, u64)> = ours
+            .iter()
+            .filter(|w| !top_wins.iter().any(|t| t.id == w.id) && (w.layer > 0 || sheet_of(w).is_some()))
+            .map(|w| {
+                let parent = sheet_of(w)
+                    .or_else(|| {
+                        // A menu of the menu bar hangs from the focused window; anything else from
+                        // the frontmost window it lies over.
+                        (!(self.menubar_mode && w.layer > 0))
+                            .then(|| top_wins.iter().find(|t| t.rect.intersects(&w.rect)).map(|t| t.id))
+                            .flatten()
+                    })
+                    .unwrap_or(front_top);
+                ((*w).clone(), parent)
+            })
+            .collect();
+        self.popups.retain(|id, p| wanted.iter().any(|(w, parent)| w.id == *id && w.rect == p.guest.rect && *parent == p.parent));
+        for (w, parent) in wanted {
+            if !self.popups.contains_key(&w.id) && self.tops.get(&parent).is_some_and(|m| m.p.configured) {
+                if let Some(p) = self.make_popup(qh, w.clone(), parent) {
+                    self.popups.insert(w.id, p);
                 }
             }
         }
     }
 
-    fn make_popup(&self, qh: &QueueHandle<Self>, guest: GuestWindow) -> Option<PopupWin> {
-        let main = self.main.as_ref()?;
-        let (mw, mh) = self.main_size()?;
-        // Where the popup's top-left goes on the main surface. A menu dropped from the guest's
-        // menu bar (and its submenus) is placed against our menu strip, whose origin is the
+    /// The app shows no window: wait a moment for a new one (Mac apps run on with none), then exit.
+    fn on_no_windows(&mut self, hidden: &[u64]) {
+        if self.tops.values().any(|m| m.minimized && hidden.contains(&m.guest.id)) {
+            return; // minimized ones are still the app's windows
+        }
+        if !self.tops.is_empty() {
+            self.tops.clear();
+        }
+        self.popups.clear();
+        if self.missing_since.is_none() {
+            self.missing_since = Some(Instant::now());
+            let timer = calloop::timer::Timer::from_duration(Duration::from_millis(1500));
+            let _ = self.loop_handle.insert_source(timer, |_, _, st: &mut State| {
+                if st.tops.is_empty() && st.missing_since.is_some() {
+                    st.exit = true;
+                }
+                calloop::timer::TimeoutAction::Drop
+            });
+        }
+    }
+
+    fn make_popup(&self, qh: &QueueHandle<Self>, guest: GuestWindow, parent: u64) -> Option<PopupWin> {
+        let main = self.tops.get(&parent)?;
+        let (mw, mh) = self.top_size(parent)?;
+        // Where the popup's top-left goes on the parent's surface. A menu dropped from the
+        // guest's menu bar (and its submenus) is placed against our menu strip, whose origin is the
         // guest screen's; anything else is placed relative to the Mac window.
         let (px, py) = if self.menubar_mode && guest.layer > 0 {
             (guest.rect.x, guest.rect.y)
@@ -468,15 +538,11 @@ impl State {
         pos.set_offset(px - ax, py - ay);
         pos.set_constraint_adjustment(ConstraintAdjustment::None);
         let popup = Popup::new(main.window.xdg_surface(), &pos, qh, &self.compositor, &self.xdg_shell).ok()?;
-        Some(PopupWin { popup, p: Present::default(), guest })
+        Some(PopupWin { popup, p: Present::default(), guest, parent })
     }
 
     fn mark_dirty(&mut self, t: Target) {
-        let p = match &t {
-            Target::Main => self.main.as_mut().map(|m| &mut m.p),
-            Target::Popup(id) => self.popups.get_mut(id).map(|p| &mut p.p),
-        };
-        let Some(p) = p else { return };
+        let Some(p) = self.present_mut(t) else { return };
         p.dirty = true;
         if p.configured && !p.frame_pending {
             self.draw(t);
@@ -516,20 +582,20 @@ impl State {
                 return;
             }
         };
-        if self.main.as_ref().is_some_and(|m| m.guest.id == id) {
-            self.mark_dirty(Target::Main);
+        if self.tops.contains_key(&id) {
+            self.mark_dirty(Target::Top(id));
         } else if self.popups.contains_key(&id) {
             self.mark_dirty(Target::Popup(id));
         }
     }
 
     /// Shows dma-buf slot `slot` of guest window `window` on the surface that shows the window
-    /// (the main window's content subsurface, or its popup): whether it did. The slot is the
+    /// (its toplevel's content subsurface, or its popup): whether it did. The slot is the
     /// compositor's from here until its buffer's release.
     fn show_dma(&mut self, window: u64, slot: u32, size: (u32, u32), stride: u32,
                 fd: Option<std::os::fd::OwnedFd>) -> bool {
         let qh = self.qh.clone();
-        let (surface, rect, is_main) = if let Some(m) = self.main.as_ref().filter(|m| m.guest.id == window) {
+        let (surface, rect, is_main) = if let Some(m) = self.tops.get(&window) {
             (m.content.1.clone(), m.guest.rect, true)
         } else if let Some(p) = self.popups.get(&window).filter(|p| p.p.configured) {
             (p.popup.wl_surface().clone(), p.guest.rect, false)
@@ -567,8 +633,8 @@ impl State {
         surface.damage_buffer(0, 0, size.0 as i32, size.1 as i32);
         surface.commit();
         if is_main && !was_shown {
-            // The main surface stops drawing the window: it shows on the subsurface now.
-            self.mark_dirty(Target::Main);
+            // The toplevel's surface stops drawing the window: it shows on the subsurface now.
+            self.mark_dirty(Target::Top(window));
         }
         true
     }
@@ -590,12 +656,15 @@ impl State {
 
     fn on_frame(&mut self, damage: Rect) {
         let strip = self.strip_h();
-        let captured = self.main.as_ref().is_some_and(|m| self.captured(&m.guest));
-        if let Some(m) = &self.main {
-            let menubar_live = strip > 0 && self.app_frontmost && damage.y < strip;
-            if (!captured && damage.intersects(&m.guest.rect)) || menubar_live {
-                self.mark_dirty(Target::Main);
-            }
+        let menubar_live = strip > 0 && self.app_frontmost && damage.y < strip;
+        let hit: Vec<u64> = self
+            .tops
+            .values()
+            .filter(|m| menubar_live || (damage.intersects(&m.guest.rect) && !self.captured(&m.guest)))
+            .map(|m| m.guest.id)
+            .collect();
+        for id in hit {
+            self.mark_dirty(Target::Top(id));
         }
         let hit: Vec<u64> = self
             .popups
@@ -613,7 +682,7 @@ impl State {
         let fb = fb.lock().unwrap();
 
         // Refresh the menu strip from the guest's menu bar while our app owns it.
-        if matches!(t, Target::Main) && self.opts.menubar && self.app_frontmost && fb.width > 0 {
+        if matches!(t, Target::Top(_)) && self.opts.menubar && self.app_frontmost && fb.width > 0 {
             let w = fb.width as usize;
             self.menubar.clear();
             self.menubar.extend_from_slice(&fb.pixels[..w * MENUBAR_H as usize]);
@@ -625,9 +694,9 @@ impl State {
         }
 
         let (size, surface) = match &t {
-            Target::Main => {
-                let Some(size) = self.main_size() else { return };
-                (size, self.main.as_ref().unwrap().window.wl_surface().clone())
+            Target::Top(id) => {
+                let Some(size) = self.top_size(*id) else { return };
+                (size, self.tops[id].window.wl_surface().clone())
             }
             Target::Popup(id) => {
                 let Some(p) = self.popups.get(id) else { return };
@@ -640,7 +709,7 @@ impl State {
         }
         let strip = self.strip_h() as usize;
         let (guest_id, guest_rect) = match &t {
-            Target::Main => (self.main.as_ref().unwrap().guest.id, self.main.as_ref().unwrap().guest.rect),
+            Target::Top(id) => (*id, self.tops[id].guest.rect),
             Target::Popup(id) => (*id, self.popups[id].guest.rect),
         };
         // The window's own captured frame, where there is one of its size: whole, even where other
@@ -666,8 +735,8 @@ impl State {
         if !on_dma {
             // A dma-buf frame of an old size: the window is drawn here until a new one comes.
             match &t {
-                Target::Main => {
-                    let content = self.main.as_ref().unwrap().content.1.clone();
+                Target::Top(id) => {
+                    let content = self.tops[id].content.1.clone();
                     self.hide_dma(guest_id, &content);
                 }
                 Target::Popup(_) => {
@@ -682,9 +751,9 @@ impl State {
                 }
             }
         }
-        let present = match &t {
-            Target::Main => &mut self.main.as_mut().unwrap().p,
-            Target::Popup(id) => &mut self.popups.get_mut(id).unwrap().p,
+        let present = match t {
+            Target::Top(id) => &mut self.tops.get_mut(&id).unwrap().p,
+            Target::Popup(id) => &mut self.popups.get_mut(&id).unwrap().p,
         };
         if present.size != size {
             present.buffer = None;
@@ -710,7 +779,7 @@ impl State {
         px.fill(0);
 
         match &t {
-            Target::Main => {
+            Target::Top(_) => {
                 let g = guest_rect;
                 if strip > 0 && !self.menubar.is_empty() {
                     let sw = (w as usize).min(self.menubar_w);
@@ -733,10 +802,7 @@ impl State {
 
         surface.damage_buffer(0, 0, w as i32, h as i32);
         surface.frame(&self.qh, FrameCallbackData(surface.clone()));
-        let present = match &t {
-            Target::Main => &mut self.main.as_mut().unwrap().p,
-            Target::Popup(id) => &mut self.popups.get_mut(id).unwrap().p,
-        };
+        let present = self.present_mut(t).unwrap();
         present.buffer.as_ref().unwrap().attach_to(&surface).expect("attach");
         surface.commit();
         present.frame_pending = true;
@@ -748,7 +814,7 @@ impl State {
             let Some(target) = self.target_of(&ev.surface) else { continue };
             let (x, y) = ev.position;
             // The main window's content subsurface sits below the menu strip.
-            let y = if self.main.as_ref().is_some_and(|m| m.content.1 == ev.surface) { y + self.strip_h() as f64 } else { y };
+            let y = if self.tops.values().any(|m| m.content.1 == ev.surface) { y + self.strip_h() as f64 } else { y };
             match ev.kind {
                 PointerEventKind::Enter { .. } => {
                     if let Some(p) = &self.pointer {
@@ -758,8 +824,8 @@ impl State {
                 }
                 PointerEventKind::Leave { .. } => {}
                 PointerEventKind::Motion { .. } => {
-                    if matches!(target, Target::Main) {
-                        self.last_pos = (x, y);
+                    if let Target::Top(id) = target {
+                        self.last_pos = (id, x, y);
                     }
                     self.send_pointer(&target, x, y)
                 }
@@ -771,10 +837,9 @@ impl State {
                         BTN_RIGHT => 4,
                         _ => continue,
                     };
-                    let on_window = matches!(target, Target::Main) && y >= self.strip_h() as f64;
-                    if pressed && self.buttons == 0 && on_window {
-                        if let Some(m) = &self.main {
-                            self.press = Some(((m.guest.rect.x, m.guest.rect.y), serial));
+                    if let (Target::Top(id), true) = (target, pressed && self.buttons == 0 && y >= self.strip_h() as f64) {
+                        if let Some(m) = self.tops.get(&id) {
+                            self.press = Some((id, (m.guest.rect.x, m.guest.rect.y), serial));
                         }
                     }
                     if pressed { self.buttons |= bit } else { self.buttons &= !bit }
@@ -807,12 +872,12 @@ impl State {
 
     /// Ends the guest's drag where it started and lets the compositor move the Linux window,
     /// using the still-held press's serial.
-    fn hand_off_move(&mut self, serial: u32) {
-        let (x, y) = self.last_pos;
+    fn hand_off_move(&mut self, top: u64, serial: u32) {
+        let (_, x, y) = self.last_pos;
         self.buttons = 0;
-        self.send_pointer(&Target::Main, x, y); // button up, at the press-time mapping
+        self.send_pointer(&Target::Top(top), x, y); // button up, at the press-time mapping
         self.press = None;
-        if let (Some(m), Some(seat)) = (&self.main, &self.seat) {
+        if let (Some(m), Some(seat)) = (self.tops.get(&top), &self.seat) {
             m.window.move_(seat, serial);
         }
     }
@@ -833,11 +898,7 @@ impl CompositorHandler for State {
     fn transform_changed(&mut self, _: &Connection, _: &QueueHandle<Self>, _: &wl_surface::WlSurface, _: wl_output::Transform) {}
     fn frame(&mut self, _: &Connection, _: &QueueHandle<Self>, surface: &wl_surface::WlSurface, _: u32) {
         let Some(t) = self.target_of(surface) else { return };
-        let p = match &t {
-            Target::Main => self.main.as_mut().map(|m| &mut m.p),
-            Target::Popup(id) => self.popups.get_mut(id).map(|p| &mut p.p),
-        };
-        let Some(p) = p else { return };
+        let Some(p) = self.present_mut(t) else { return };
         p.frame_pending = false;
         if p.dirty {
             self.draw(t);
@@ -857,15 +918,20 @@ impl OutputHandler for State {
 }
 
 impl WindowHandler for State {
-    fn request_close(&mut self, _: &Connection, _: &QueueHandle<Self>, _: &Window) {
-        self.exit = true;
-    }
-    fn configure(&mut self, _: &Connection, _: &QueueHandle<Self>, _: &Window, _: WindowConfigure, _: u32) {
-        // The Mac window decides the size; we draw at that size whatever the compositor suggests.
-        if let Some(m) = &mut self.main {
-            m.p.configured = true;
+    fn request_close(&mut self, _: &Connection, _: &QueueHandle<Self>, window: &Window) {
+        let Some(id) = self.tops.iter().find(|(_, m)| &m.window == window).map(|(id, _)| *id) else { return };
+        // The Mac window closes; its toplevel goes when the guest's window list drops it, and
+        // the app's last one ends CoreFerry. Without the agent, close the Linux side only.
+        match &self.capture {
+            Some(c) => c.close(id),
+            None => self.exit = true,
         }
-        self.mark_dirty(Target::Main);
+    }
+    fn configure(&mut self, _: &Connection, _: &QueueHandle<Self>, window: &Window, _: WindowConfigure, _: u32) {
+        // The Mac window decides the size; we draw at that size whatever the compositor suggests.
+        let Some(id) = self.tops.iter().find(|(_, m)| &m.window == window).map(|(id, _)| *id) else { return };
+        self.tops.get_mut(&id).unwrap().p.configured = true;
+        self.mark_dirty(Target::Top(id));
     }
 }
 
@@ -922,9 +988,12 @@ impl smithay_client_toolkit::dispatch2::Dispatch2<wl_keyboard::WlKeyboard, State
         use smithay_client_toolkit::reexports::client::WEnum;
         match event {
             wl_keyboard::Event::Enter { surface, .. } => {
-                if state.target_of(&surface).is_some() && !state.focused {
+                if let Some(Target::Top(id)) = state.target_of(&surface) {
+                    if !state.focused || state.focused_top != Some(id) {
+                        state.activate_in_guest(id);
+                    }
                     state.focused = true;
-                    state.activate_in_guest();
+                    state.focused_top = Some(id);
                 }
             }
             wl_keyboard::Event::Leave { surface, .. } => {
@@ -1084,11 +1153,11 @@ fn main() -> Result<()> {
         dma: HashMap::new(),
         dma_buffers: HashMap::new(),
         input,
-        main: None,
+        tops: HashMap::new(),
         popups: HashMap::new(),
+        focused_top: None,
         missing_since: None,
         loop_handle: event_loop.handle(),
-        minimized: false,
         app_frontmost: false,
         menubar_mode: false,
         menubar: Vec::new(),
@@ -1100,7 +1169,7 @@ fn main() -> Result<()> {
         focused: false,
         buttons: 0,
         press: None,
-        last_pos: (0.0, 0.0),
+        last_pos: (0, 0.0, 0.0),
         held_keys: HashSet::new(),
         scroll_acc: (0.0, 0.0),
         exit: false,

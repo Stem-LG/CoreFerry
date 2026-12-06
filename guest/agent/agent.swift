@@ -6,8 +6,9 @@
 // each finished frame's IOSurface on stdout. The host
 // reads that surface's pixels straight from reims-vgpu by its id, so no pixels cross here.
 //
-//   open FerryProbe.app --args --stream <App Name>
+//   open FerryProbe.app --args --stream <App Name> [--commands <fifo>]
 //       one line per frame of each window:   frame <window id> <surface id> <width> <height>
+//       and from the FIFO, one command per line:  raise <window id> | close <window id>
 //   open FerryProbe.app --args <App Name> [seconds]
 //       the probe: prints each frame's surface, then a summary.
 import AppKit
@@ -63,6 +64,8 @@ func configuration(for w: SCWindow) -> SCStreamConfiguration {
     cfg.minimumFrameInterval = CMTime(value: 1, timescale: 120)
     cfg.showsCursor = false
     cfg.ignoreShadowsSingleWindow = true
+    // A window's own shadow falls under its rounded corners; the Linux compositor draws its own.
+    cfg.ignoreShadowsDisplay = true
     // Room for the frames the agent holds while the host reads them, and the ones being drawn.
     cfg.queueDepth = heldFrames + 3
     return cfg
@@ -70,18 +73,25 @@ func configuration(for w: SCWindow) -> SCStreamConfiguration {
 
 // MARK: - Streaming
 
-/// The capture filter for window `w`: its display, without every other window (other apps', the
-/// app's own, the desktop's), so the stream shows `w` alone. macOS replaces the traffic lights of
-/// a window captured by a filter that names it or its app (desktopIndependentWindow, display
-/// including) with a "being shared" capsule; one that only excludes the others leaves them.
+/// The windows the stream of `w` leaves out: every other window over its frame (other apps', the
+/// app's own, the desktop's). Those elsewhere on the display are outside its crop, so a menu
+/// that opens away from `w` does not change its filter.
+func overlapping(_ w: SCWindow, in content: SCShareableContent) -> [SCWindow] {
+    content.windows.filter { $0.windowID != w.windowID && $0.frame.intersects(w.frame) }
+}
+
+/// The capture filter for window `w`: its display without the windows over it, so the stream
+/// shows `w` alone, with what lies outside its shape transparent. macOS replaces the traffic
+/// lights of a window captured by a filter that names it or its app (desktopIndependentWindow,
+/// display including) with a "being shared" capsule; one that only excludes the others leaves
+/// them. (Excluding every app but excepting `w` fills the rest black, corners included.)
 func streamFilter(for w: SCWindow, content: SCShareableContent) -> (SCContentFilter, SCDisplay)? {
     let center = CGPoint(x: w.frame.midX, y: w.frame.midY)
     guard let display = content.displays.first(where: { $0.frame.contains(center) })
         ?? content.displays.first(where: { $0.frame.intersects(w.frame) }) ?? content.displays.first else {
         return nil
     }
-    let others = content.windows.filter { $0.windowID != w.windowID }
-    return (SCContentFilter(display: display, excludingWindows: others), display)
+    return (SCContentFilter(display: display, excludingWindows: overlapping(w, in: content)), display)
 }
 
 func configuration(for w: SCWindow, on display: SCDisplay) -> SCStreamConfiguration {
@@ -105,14 +115,13 @@ func onScreenOrigin(of frame: CGRect, on display: SCDisplay) -> CGPoint? {
     return (x, y) == (frame.minX, frame.minY) ? nil : CGPoint(x: x, y: y)
 }
 
-/// Moves the window of app `pid` whose frame is `frame` to `origin` with the Accessibility API.
-/// False where the agent may not (no Accessibility permission) or no window matched.
-@discardableResult
-func moveWindow(pid: pid_t, frame: CGRect, to origin: CGPoint) -> Bool {
+/// The Accessibility element of app `pid`'s window whose frame is `frame`, where the agent may
+/// see it (the Accessibility permission).
+func axWindow(pid: pid_t, frame: CGRect) -> AXUIElement? {
     let app = AXUIElementCreateApplication(pid)
     var value: CFTypeRef?
     guard AXUIElementCopyAttributeValue(app, kAXWindowsAttribute as CFString, &value) == .success,
-          let windows = value as? [AXUIElement] else { return false }
+          let windows = value as? [AXUIElement] else { return nil }
     for win in windows {
         var p: CFTypeRef?, sz: CFTypeRef?
         var pos = CGPoint.zero, size = CGSize.zero
@@ -120,13 +129,51 @@ func moveWindow(pid: pid_t, frame: CGRect, to origin: CGPoint) -> Bool {
               AXUIElementCopyAttributeValue(win, kAXSizeAttribute as CFString, &sz) == .success,
               AXValueGetValue(p as! AXValue, .cgPoint, &pos),
               AXValueGetValue(sz as! AXValue, .cgSize, &size) else { continue }
-        guard abs(pos.x - frame.minX) < 2, abs(pos.y - frame.minY) < 2,
-              abs(size.width - frame.width) < 2, abs(size.height - frame.height) < 2 else { continue }
-        var to = origin
-        guard let v = AXValueCreate(.cgPoint, &to) else { return false }
-        return AXUIElementSetAttributeValue(win, kAXPositionAttribute as CFString, v) == .success
+        if abs(pos.x - frame.minX) < 2, abs(pos.y - frame.minY) < 2,
+           abs(size.width - frame.width) < 2, abs(size.height - frame.height) < 2 {
+            return win
+        }
     }
-    return false
+    return nil
+}
+
+/// Moves the window of app `pid` whose frame is `frame` to `origin` with the Accessibility API.
+/// False where the agent may not (no Accessibility permission) or no window matched.
+@discardableResult
+func moveWindow(pid: pid_t, frame: CGRect, to origin: CGPoint) -> Bool {
+    guard let win = axWindow(pid: pid, frame: frame) else { return false }
+    var to = origin
+    guard let v = AXValueCreate(.cgPoint, &to) else { return false }
+    return AXUIElementSetAttributeValue(win, kAXPositionAttribute as CFString, v) == .success
+}
+
+/// Carries out a command from the host (`raise <id>`, `close <id>`) on the app's window `id`:
+/// raise makes it the app's key window and the app the active one, as a click on it would; close
+/// presses its close button.
+func command(_ line: String) async {
+    let f = line.split(separator: " ")
+    guard f.count == 2, let id = CGWindowID(f[1]),
+          let content = try? await SCShareableContent.excludingDesktopWindows(true, onScreenWindowsOnly: false),
+          let w = content.windows.first(where: { $0.windowID == id }),
+          let pid = w.owningApplication?.processID, let win = axWindow(pid: pid, frame: w.frame) else {
+        fputs("command \(line): no such window\n", stderr)
+        return
+    }
+    switch f[0] {
+    case "raise":
+        AXUIElementSetAttributeValue(win, kAXMinimizedAttribute as CFString, kCFBooleanFalse)
+        AXUIElementSetAttributeValue(win, kAXMainAttribute as CFString, kCFBooleanTrue)
+        AXUIElementPerformAction(win, kAXRaiseAction as CFString)
+        NSRunningApplication(processIdentifier: pid)?.activate()
+    case "close":
+        var button: CFTypeRef?
+        if AXUIElementCopyAttributeValue(win, kAXCloseButtonAttribute as CFString, &button) == .success,
+           let button {
+            AXUIElementPerformAction(button as! AXUIElement, kAXPressAction as CFString)
+        }
+    default:
+        fputs("command \(line): unknown\n", stderr)
+    }
 }
 
 /// The windows of an app worth a stream: its on-screen windows of a real size, menus and pop-overs
@@ -173,7 +220,7 @@ final class WindowStream: NSObject, SCStreamOutput, SCStreamDelegate {
     /// Starts the stream, or brings its filter and crop up to date with `w`.
     func update(_ w: SCWindow, content: SCShareableContent) async {
         guard let (filter, d) = streamFilter(for: w, content: content) else { return }
-        let others = Set(content.windows.map(\.windowID)).subtracting([id])
+        let others = Set(overlapping(w, in: content).map(\.windowID))
         guard let s = stream else {
             let s = SCStream(filter: filter, configuration: configuration(for: w, on: d), delegate: self)
             do {
@@ -205,14 +252,13 @@ final class WindowStream: NSObject, SCStreamOutput, SCStreamDelegate {
     }
 }
 
-/// Streams every window of an app, each on its own, and keeps its main window whole on the display.
+/// Streams every window of an app, each on its own, and keeps its windows whole on the display.
 final class Capturer {
     let app: String
     var streams: [CGWindowID: WindowStream] = [:]
-    /// The main window's frame at the last tick, and how many ticks it has stayed: a window past
-    /// the display's edge is moved back once it is still, not while a drag moves it.
-    var mainFrame: CGRect = .null
-    var still = 0
+    /// Each normal window's frame at the last tick, and how many ticks it has stayed: a window
+    /// past the display's edge is moved back once it is still, not while a drag moves it.
+    var still: [CGWindowID: (CGRect, Int)] = [:]
     var warnedAX = false
 
     init(app: String) { self.app = app }
@@ -234,23 +280,47 @@ final class Capturer {
         keepOnScreen(content)
     }
 
-    /// Only what is on the guest's display is captured, and the Linux window shows the guest window
-    /// wherever it is: keep the main window whole on the display.
+    /// Only what is on the guest's display is captured, and each Linux window shows its guest
+    /// window wherever it is: keep the app's normal windows whole on the display.
     func keepOnScreen(_ content: SCShareableContent) {
-        guard let w = mainWindow(of: app, in: content) else { return }
-        still = w.frame == mainFrame ? still + 1 : 0
-        mainFrame = w.frame
-        guard still >= 2, let d = content.displays.first(where: { $0.frame.intersects(w.frame) }) ?? content.displays.first,
-              let origin = onScreenOrigin(of: w.frame, on: d), let pid = w.owningApplication?.processID else { return }
-        if !moveWindow(pid: pid, frame: w.frame, to: origin), !warnedAX {
-            warnedAX = true
-            fputs("cannot move window \(w.windowID) on screen (Accessibility trusted: \(AXIsProcessTrusted()))\n", stderr)
+        let normal = captured(of: app, in: content).filter { $0.windowLayer == 0 && $0.frame.width > 40 }
+        still = still.filter { id, _ in normal.contains { $0.windowID == id } }
+        for w in normal {
+            let (last, n) = still[w.windowID] ?? (.null, 0)
+            let ticks = w.frame == last ? n + 1 : 0
+            still[w.windowID] = (w.frame, ticks)
+            guard ticks >= 2,
+                  let d = content.displays.first(where: { $0.frame.intersects(w.frame) }) ?? content.displays.first,
+                  let origin = onScreenOrigin(of: w.frame, on: d), let pid = w.owningApplication?.processID else {
+                continue
+            }
+            if !moveWindow(pid: pid, frame: w.frame, to: origin), !warnedAX {
+                warnedAX = true
+                fputs("cannot move window \(w.windowID) on screen (Accessibility trusted: \(AXIsProcessTrusted()))\n", stderr)
+            }
+            still[w.windowID] = (w.frame, 0)
         }
-        still = 0
     }
 }
 
-func streamApp(_ app: String) async -> Never {
+func streamApp(_ app: String, commands: String?) async -> Never {
+    // The host's commands, one per line from a FIFO the host writes through ssh. Opened for
+    // reading and writing, so the open waits for no writer and a writer's end is no EOF.
+    if let path = commands {
+        Thread.detachNewThread {
+            let fd = open(path, O_RDWR)
+            guard fd >= 0, let f = fdopen(fd, "r") else {
+                fputs("cannot open the commands FIFO \(path)\n", stderr)
+                return
+            }
+            var line: UnsafeMutablePointer<CChar>? = nil
+            var cap = 0
+            while getline(&line, &cap, f) > 0 {
+                let text = String(cString: line!).trimmingCharacters(in: .whitespacesAndNewlines)
+                Task { await command(text) }
+            }
+        }
+    }
     let capturer = Capturer(app: app)
     while true {
         await capturer.tick()
@@ -311,7 +381,8 @@ public func ferryMain(_ argc: Int32, _ argv: UnsafeMutablePointer<UnsafeMutableP
     let args = Array(CommandLine.arguments.dropFirst())
     Task {
         if args.first == "--stream", args.count >= 2 {
-            await streamApp(args[1])
+            let commands = args.firstIndex(of: "--commands").flatMap { $0 + 1 < args.count ? args[$0 + 1] : nil }
+            await streamApp(args[1], commands: commands)
         } else if let app = args.first {
             await probe(app, seconds: args.count >= 2 ? Double(args[1]) ?? 5 : 5)
         } else {

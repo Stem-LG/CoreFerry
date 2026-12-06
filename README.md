@@ -4,7 +4,7 @@ Run macOS apps from a VM as individual windows on the Linux desktop, in the spir
 x86-64 macOS 26 on QEMU/KVM with [reims-vgpu](https://github.com/steelbrain/reims-vgpu), which gives
 the guest hardware-accelerated Metal on the host's Vulkan GPU.
 
-This is an early prototype. Each run shows one app.
+This is an early prototype. Each run shows one app, each of its windows as a Linux window of its own.
 
 ## How it works today
 
@@ -14,10 +14,11 @@ This is an early prototype. Each run shows one app.
 - **Windows:** `guest/windows.js` runs inside macOS over SSH (`osascript -l JavaScript`). It streams every
   on-screen window's owner, layer and bounds via `CGWindowListCopyWindowInfo`, which needs no permission.
 - **Display:** `src/main.rs` draws on Wayland directly with smithay-client-toolkit:
-  - the app's main window becomes an xdg toplevel, with anti-aliased rounded corners (`src/paint.rs`)
-  - its menus and pop-overs (higher-layer windows of the same process) become xdg popups, so they can
-    extend past the window
-  - the app's part of the macOS menu bar becomes a strip above the window
+  - each of the app's normal windows becomes an xdg toplevel; focusing one raises its Mac window, and
+    closing one closes the Mac window (the agent, below)
+  - its menus, pop-overs and sheets become xdg popups of the window they belong to, so they can
+    extend past it
+  - the app's part of the macOS menu bar becomes a strip above each window
 - **Input:** pointer and raw evdev scancodes go back over VNC (`src/rfb.rs`, `src/keymap.rs`). QEMU's
   extended key event carries the scancodes, so the guest's keyboard layout applies. Ctrl is sent as ⌘.
 - **Moving windows:** when macOS starts moving its window under a drag, the drag is handed to the
@@ -67,8 +68,7 @@ host can run these steps over SSH.
 - The agent captures the window from its display, so it keeps the guest window whole on the
   display, moving it back (Accessibility) when it goes past an edge. A window larger than the guest
   display is cut.
-- Only one main window per app is shown; the app's other normal windows (a second document window)
-  stay in the guest, though they no longer show inside the main window's frames.
+- The menu-bar strip shows on every window of the app, not only the focused one.
 - The display is drawn at 1x. Corners use a fixed radius rather than the window's real shape.
 - `upstream/` (reims-vgpu checkout, git-ignored) is reference material and the source build.
 
@@ -81,14 +81,18 @@ host can run these steps over SSH.
   of the app's and every other app's left out, cropped to the window, so neither other apps nor the
   app's own overlapping windows show in it. A filter that names the window or its app makes macOS
   replace its traffic lights with a "being shared" capsule. The agent holds its last three frames
-  per window so a surface is not drawn into again while the host reads it.
+  per window so a surface is not drawn into again while the host reads it. Window shadows are left
+  out (`ignoreShadowsDisplay`): they fall under the rounded corners. The agent also takes
+  `raise <id>` and `close <id>` commands on a FIFO, carried out with Accessibility.
 - **Host:** `patches/reims-vgpu-surface-reads.patch` makes reims-vgpu serve reads of single IOSurfaces
   by id on a Unix socket (`REIMS_VGPU_SURFACE_SOCKET` in QEMU's environment, set with
   `reims-ctl set mac --env REIMS_VGPU_SURFACE_SOCKET=$XDG_RUNTIME_DIR/coreferry-surfaces.sock`). A read
   draws the surface's latest texture on the GPU into a BGRA8 texture of its size. The client either
   gets the pixels back over the socket, in 1-8 ms, or names a slot: then the texture is a linear
   dma-buf the read draws into, and its fd is passed over the socket (`SCM_RIGHTS`) whenever the
-  slot is made or remade for a new size. reims-vgpu keeps its own reference to textures over the surfaces asked for, because
+  slot is made or remade for a new size. A read first waits for the guest command buffers that
+  write the surface, as a present of it does; without that, the first frames of a new stream (a
+  menu just opened) read blank. reims-vgpu keeps its own reference to textures over the surfaces asked for, because
   WindowServer often destroys its texture before the host asks.
 - **ferry-proto:** `src/capture.rs` starts the agent over SSH and reads each window's newest frame,
   skipping the ones it was too slow for. Where the compositor has `zwp_linux_dmabuf_v1`, each window

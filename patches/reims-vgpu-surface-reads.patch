@@ -180,6 +180,29 @@ index 89693c8df..de7d6cef0 100644
                          }
                          Ok(Ok(()))
                      }
+diff --git a/crates/reims-vgpu/src/graphics/present.rs b/crates/reims-vgpu/src/graphics/present.rs
+index 0f83934fd..0460043b1 100644
+--- a/crates/reims-vgpu/src/graphics/present.rs
++++ b/crates/reims-vgpu/src/graphics/present.rs
+@@ -465,6 +465,18 @@ impl<P: Platform> PresentQueue<P> {
+     /// `writers`, less each of a queue the host does not hold ([`Self::queue_made`] to
+     /// [`Self::queue_gone`], [`Self::context_gone`] or [`Self::reset`]), and each whose seqno is
+     /// past every seqno its queue's ring has published.
++    /// CoreFerry: whether every command buffer of `writers` has finished, as a present of the
++    /// surface they write waits for them ([`Self::show_ready`]); a read of the surface waits so.
++    pub(crate) fn writers_finished(&self, writers: &[RgfxSurfaceWriter]) -> bool {
++        let writers = self.published(writers.to_vec());
++        let state = self.state.lock();
++        writers.iter().all(|w| {
++            let queue = &w.queue_obj_id;
++            (state.finished.get(queue)).is_some_and(|&done| done >= w.seqno)
++                || (state.apart.get(queue)).is_some_and(|a| a.contains(&w.seqno))
++        })
++    }
++
+     fn published(&self, writers: Vec<RgfxSurfaceWriter>) -> Vec<RgfxSurfaceWriter> {
+         if writers.is_empty() {
+             return writers;
 diff --git a/crates/reims-vgpu/src/graphics/read.rs b/crates/reims-vgpu/src/graphics/read.rs
 index c24db9fda..f721ef538 100644
 --- a/crates/reims-vgpu/src/graphics/read.rs
@@ -336,10 +359,10 @@ index c24db9fda..f721ef538 100644
      /// A texture of `width` × `height` for the reads, on the draw's device; [`Error::Metal`]
 diff --git a/crates/reims-vgpu/src/graphics/surface_read.rs b/crates/reims-vgpu/src/graphics/surface_read.rs
 new file mode 100644
-index 000000000..09304ebfa
+index 000000000..1f3fb4267
 --- /dev/null
 +++ b/crates/reims-vgpu/src/graphics/surface_read.rs
-@@ -0,0 +1,258 @@
+@@ -0,0 +1,270 @@
 +//! [`SurfaceRead`]: one IOSurface's pixels, read back for the host by its global id (CoreFerry).
 +//!
 +//! **What a read draws.** The latest texture a guest process made over the surface's plane 0
@@ -465,6 +488,18 @@ index 000000000..09304ebfa
 +        let control = self.control.upgrade().ok_or(Error::InvalidArgument)?;
 +        let found = entry::run(|_| control.decoder().surface_for_read(id))
 +            .ok_or(Error::InvalidArgument)?;
++        // The guest's command buffers that write the surface may not have run on the host yet:
++        // the read waits for them as a present of the surface would, a while at most.
++        if !found.writers.is_empty() {
++            let until = std::time::Instant::now() + std::time::Duration::from_millis(100);
++            while !control.presents.writers_finished(&found.writers) {
++                if std::time::Instant::now() >= until {
++                    log::debug!(target: "coreferry", "surface {id}: its writers did not finish in time");
++                    break;
++                }
++                std::thread::sleep(std::time::Duration::from_micros(250));
++            }
++        }
 +        drop(control);
 +        let width = u32::try_from(found.texture.width()).map_err(|_| Error::Metal)?;
 +        let height = u32::try_from(found.texture.height()).map_err(|_| Error::Metal)?;

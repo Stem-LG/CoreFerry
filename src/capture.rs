@@ -60,9 +60,28 @@ struct Shared {
 #[derive(Clone)]
 pub struct Capture {
     shared: Arc<(Mutex<Shared>, Condvar)>,
+    /// The agent's stdin, through ssh: its commands.
+    commands: Arc<Mutex<std::process::ChildStdin>>,
 }
 
 impl Capture {
+    /// Has the agent raise guest window `window` (make it the app's key window, the app active).
+    pub fn raise(&self, window: u64) {
+        self.command(&format!("raise {window}"));
+    }
+
+    /// Has the agent close guest window `window` (its close button).
+    pub fn close(&self, window: u64) {
+        self.command(&format!("close {window}"));
+    }
+
+    fn command(&self, line: &str) {
+        let mut w = self.commands.lock().unwrap();
+        if let Err(e) = writeln!(w, "{line}").and_then(|_| w.flush()) {
+            eprintln!("ferry: capture agent: {e}");
+        }
+    }
+
     /// Slot `slot` of `window` is free again: the compositor let go of its buffer.
     pub fn release(&self, window: u64, slot: u32) {
         let (lock, cv) = &*self.shared;
@@ -89,24 +108,29 @@ pub fn start(
 ) -> Result<Capture> {
     let conn = UnixStream::connect(socket).with_context(|| format!("connecting to {socket}"))?;
 
-    // The agent runs as FerryProbe.app (which holds the Screen Recording permission) through
-    // `open`, so launchd is its parent; its stdout is a FIFO this ssh session reads. When the
-    // session ends the FIFO's reader goes, and the agent dies of SIGPIPE at its next frame.
+    // The agent runs as FerryProbe.app (which holds the Screen Recording and Accessibility
+    // permissions) through `open`, so launchd is its parent; its stdout and stdin are FIFOs this
+    // ssh session reads and writes. The FIFOs' ends here open before `open` runs: the agent's
+    // launch opens its stdout FIFO and waits for a reader. The agent opens the commands FIFO
+    // itself, read-write, so neither side waits for the other there. When the session ends the FIFO's reader goes, and the agent
+    // dies of SIGPIPE at its next frame.
     let script = format!(
-        "f=$(mktemp -u /tmp/ferry-agent.XXXXXX); mkfifo \"$f\" && \
-         open -n --stdout \"$f\" --stderr /tmp/ferry-agent.err ~/CoreFerry/FerryProbe.app --args --stream {app} && \
-         exec cat \"$f\"",
+        "f=$(mktemp -u /tmp/ferry-agent.XXXXXX); mkfifo \"$f\" \"$f.in\" && \
+         {{ cat \"$f\" & r=$!; cat <&0 >\"$f.in\" & \
+           open -n --stdout \"$f\" --stderr /tmp/ferry-agent.err ~/CoreFerry/FerryProbe.app \
+             --args --stream {app} --commands \"$f.in\"; wait $r; }}",
         app = crate::shell_quote(app)
     );
     let mut child = Command::new("ssh")
         .args(["-T", ssh, &script])
-        .stdin(Stdio::null())
+        .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .spawn()
         .context("starting ssh for the capture agent")?;
     let stdout = child.stdout.take().unwrap();
+    let commands = Arc::new(Mutex::new(child.stdin.take().unwrap()));
 
-    let capture = Capture { shared: Arc::new((Mutex::new(Shared::default()), Condvar::new())) };
+    let capture = Capture { shared: Arc::new((Mutex::new(Shared::default()), Condvar::new())), commands };
 
     let lines = capture.clone();
     std::thread::Builder::new().name("agent".into()).spawn(move || {
