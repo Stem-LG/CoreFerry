@@ -12,6 +12,8 @@
 //                                                 | menu <path> | press <path>
 //       the app's menu bar's titles, whenever they change:  menubar <JSON array of titles>
 //       a menu's items, as asked:                           menu <path> <JSON array of items>
+//       the app's real windows (Accessibility's: not pop-overs, sheets or menus), when they
+//       change:                                             windows <JSON array of window ids>
 //       where a path is the menu bar item's index, then each item's index, joined by dots.
 //   open FerryProbe.app --args <App Name> [seconds]
 //       the probe: prints each frame's surface, then a summary.
@@ -296,6 +298,17 @@ func command(_ line: String) async {
             say("attrs \(f[1]) \(list.joined(separator: " | "))")
         }
         return
+    case ("axwindows", 1):
+        if let pid = appPid() {
+            let app = AXUIElementCreateApplication(pid)
+            let list = ((ax(app, kAXWindowsAttribute) as? [AXUIElement]) ?? []).map { w -> String in
+                var id: CGWindowID = 0
+                _ = _AXUIElementGetWindow(w, &id)
+                return "\(id):\(ax(w, kAXRoleAttribute) as? String ?? "?")/\(ax(w, kAXSubroleAttribute) as? String ?? "?")"
+            }
+            say("axwindows \(list.joined(separator: " "))")
+        }
+        return
     case ("press", 2):
         if let p = parsePath(f[1]), let e = menuElement(p) {
             NSRunningApplication(processIdentifier: appPid() ?? 0)?.activate()
@@ -449,6 +462,27 @@ final class Capturer {
             await ws.update(w, content: content)
         }
         keepOnScreen(content)
+        reportWindows()
+    }
+
+    /// The app's windows Accessibility lists, as last told the host.
+    var lastWindows = ""
+
+    /// Tells the host which of the app's windows are real ones where that changed. The window
+    /// server lists a pop-over (Safari's Downloads) as a window like any other; Accessibility
+    /// lists only windows, so the host shows the rest as popups.
+    func reportWindows() {
+        guard let pid = appPid(), AXIsProcessTrusted() else { return }
+        let app = AXUIElementCreateApplication(pid)
+        let ids: [CGWindowID] = ((ax(app, kAXWindowsAttribute) as? [AXUIElement]) ?? []).compactMap { w in
+            var id: CGWindowID = 0
+            return _AXUIElementGetWindow(w, &id) == .success && id != 0 ? id : nil
+        }.sorted()
+        let line = json(ids)
+        if line != lastWindows {
+            lastWindows = line
+            say("windows \(line)")
+        }
     }
 
     /// Only what is on the guest's display is captured, and each Linux window shows its guest

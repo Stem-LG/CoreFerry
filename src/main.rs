@@ -323,6 +323,14 @@ struct State {
     last_press: Option<(u32, Instant)>,
     /// Captured menus whose grab the compositor refused: shown without one.
     no_grab: HashSet<u64>,
+    /// The app's real windows, as the agent tells them (Accessibility's list): its other
+    /// normal-layer windows are pop-overs and sheets, shown as popups. None until it tells.
+    real_windows: Option<HashSet<u64>>,
+    /// When each guest window was first seen: one the agent has not classed yet waits a moment.
+    first_seen: HashMap<u64, Instant>,
+    /// The last window list, to class it again when the agent's list comes.
+    last_windows: Option<(Vec<GuestWindow>, Vec<u64>)>,
+    started: Instant,
     missing_since: Option<Instant>,
     loop_handle: calloop::LoopHandle<'static, State>,
     /// Our app is the guest's frontmost, so the guest's menu bar shows its menus.
@@ -412,7 +420,55 @@ impl State {
         }
     }
 
+    /// Classes the last window list again (the agent's list of real windows changed, or a
+    /// window waited long enough for it).
+    fn reclass(&mut self) {
+        if let Some((wins, hidden)) = self.last_windows.clone() {
+            let qh = self.qh.clone();
+            self.on_windows(&qh, wins, hidden);
+        }
+    }
+
+    /// Whether guest window `w` (normal layer) is one of the app's real windows: yes, no (a
+    /// pop-over or sheet), or not known yet (None: new, and the agent has not classed it).
+    fn is_real(&self, w: &GuestWindow) -> Option<bool> {
+        let Some(real) = &self.real_windows else {
+            // The agent has not told yet: wait for it a moment as it starts, unless there is none.
+            let waiting = self.capture.is_some() && self.started.elapsed() < Duration::from_secs(2);
+            if waiting {
+                let timer = calloop::timer::Timer::from_duration(Duration::from_millis(2010) - self.started.elapsed());
+                let _ = self.loop_handle.insert_source(timer, |_, _, st: &mut State| {
+                    st.reclass();
+                    calloop::timer::TimeoutAction::Drop
+                });
+            }
+            return (!waiting).then_some(true);
+        };
+        if real.contains(&w.id) {
+            return Some(true);
+        }
+        let young = self.first_seen.get(&w.id).is_some_and(|t| t.elapsed() < Duration::from_millis(250));
+        (!young).then_some(false)
+    }
+
     fn on_windows(&mut self, qh: &QueueHandle<Self>, wins: Vec<GuestWindow>, hidden: Vec<u64>) {
+        self.last_windows = Some((wins.clone(), hidden.clone()));
+        self.first_seen.retain(|id, _| wins.iter().any(|w| w.id == *id));
+        let mut new = false;
+        for w in &wins {
+            self.first_seen.entry(w.id).or_insert_with(|| {
+                new = true;
+                Instant::now()
+            });
+        }
+        if new && self.real_windows.is_some() {
+            // Class the new windows again once the agent has had time to tell of them.
+            let timer = calloop::timer::Timer::from_duration(Duration::from_millis(260));
+            let _ = self.loop_handle.insert_source(timer, |_, _, st: &mut State| {
+                st.reclass();
+                calloop::timer::TimeoutAction::Drop
+            });
+        }
         // The app's process: its windows' (the app's own name may also own helper processes).
         let Some(pid) = wins
             .iter()
@@ -426,8 +482,11 @@ impl State {
         let ours: Vec<&GuestWindow> = wins.iter().filter(|w| w.pid == pid).collect();
         // The app's normal windows. A sheet is one too, but it hangs centred from the top of the
         // window it belongs to: it becomes a popup of that window.
-        let normal: Vec<&GuestWindow> =
-            ours.iter().copied().filter(|w| w.layer == 0 && w.rect.w > 40 && w.rect.h > 40).collect();
+        let normal: Vec<&GuestWindow> = ours
+            .iter()
+            .copied()
+            .filter(|w| w.layer == 0 && w.rect.w > 40 && w.rect.h > 40 && self.is_real(w) == Some(true))
+            .collect();
         let sheet_of = |c: &GuestWindow| {
             normal
                 .iter()
@@ -523,7 +582,10 @@ impl State {
         let front_top = self.focused_top.filter(|id| self.tops.contains_key(id)).unwrap_or(top_wins[0].id);
         let wanted: Vec<(GuestWindow, u64)> = ours
             .iter()
-            .filter(|w| !top_wins.iter().any(|t| t.id == w.id) && (w.layer > 0 || sheet_of(w).is_some()))
+            .filter(|w| {
+                !top_wins.iter().any(|t| t.id == w.id)
+                    && (w.layer > 0 || sheet_of(w).is_some() || self.is_real(w) == Some(false))
+            })
             .map(|w| {
                 let parent = sheet_of(w)
                     .or_else(|| {
@@ -537,7 +599,27 @@ impl State {
                 ((*w).clone(), parent)
             })
             .collect();
-        self.popups.retain(|id, p| wanted.iter().any(|(w, parent)| w.id == *id && w.rect == p.guest.rect && *parent == p.parent));
+        self.popups.retain(|id, p| wanted.iter().any(|(w, parent)| w.id == *id && *parent == p.parent));
+        // One that moved or resized (a pop-over growing as it opens) moves in place.
+        let moved: Vec<GuestWindow> = wanted
+            .iter()
+            .filter(|(w, _)| self.popups.get(&w.id).is_some_and(|p| p.guest.rect != w.rect))
+            .map(|(w, _)| w.clone())
+            .collect();
+        for w in moved {
+            let p = &self.popups[&w.id];
+            let pos = (p.popup.xdg_popup().version() >= 3).then(|| self.popup_positioner(&w, p.parent)).flatten();
+            match pos {
+                Some(pos) => {
+                    let p = self.popups.get_mut(&w.id).unwrap();
+                    p.popup.reposition(&pos, 0);
+                    p.guest = w;
+                }
+                None => {
+                    self.popups.remove(&w.id);
+                }
+            }
+        }
         for (w, parent) in wanted {
             if !self.popups.contains_key(&w.id) && self.tops.get(&parent).is_some_and(|m| m.p.configured) {
                 if let Some(p) = self.make_popup(qh, w.clone(), parent) {
@@ -570,6 +652,20 @@ impl State {
 
     fn make_popup(&self, qh: &QueueHandle<Self>, guest: GuestWindow, parent: u64) -> Option<PopupWin> {
         let main = self.tops.get(&parent)?;
+        let pos = self.popup_positioner(&guest, parent)?;
+        // A menu (a context menu, a pop-up button's) or a pop-over that opened at a click grabs
+        // as a Linux menu does: a click anywhere outside it closes it.
+        let grab = (guest.layer == MENU_LAYER || (guest.layer == 0 && self.is_real(&guest) == Some(false)))
+            && !self.no_grab.contains(&guest.id)
+            && self.last_press.is_some_and(|(_, at)| at.elapsed() < Duration::from_millis(1500));
+        let _ = qh;
+        let (popup, grabbed) = self.new_popup(main.window.xdg_surface(), &pos, grab)?;
+        Some(PopupWin { popup, p: Present { born: Some(Instant::now()), ..Present::default() }, guest, parent, grabbed })
+    }
+
+    /// Where guest window `guest` shows, as a popup of toplevel `parent`.
+    fn popup_positioner(&self, guest: &GuestWindow, parent: u64) -> Option<XdgPositioner> {
+        let main = self.tops.get(&parent)?;
         let (mw, mh) = self.top_size(parent)?;
         // Where the popup's top-left goes on the parent's surface. A menu dropped from the
         // guest's menu bar (and its submenus) is placed against our menu strip, whose origin is the
@@ -593,14 +689,11 @@ impl State {
         pos.set_constraint_adjustment(
             ConstraintAdjustment::SlideX | ConstraintAdjustment::SlideY | ConstraintAdjustment::FlipX | ConstraintAdjustment::FlipY,
         );
-        // A menu (a context menu, a pop-up button's) that opened at a click grabs as a Linux menu
-        // does: a click anywhere outside it closes it.
-        let grab = guest.layer == MENU_LAYER
-            && !self.no_grab.contains(&guest.id)
-            && self.last_press.is_some_and(|(_, at)| at.elapsed() < Duration::from_millis(1500));
-        let _ = qh;
-        let (popup, grabbed) = self.new_popup(main.window.xdg_surface(), &pos, grab)?;
-        Some(PopupWin { popup, p: Present { born: Some(Instant::now()), ..Present::default() }, guest, parent, grabbed })
+        // A popup moved in place keeps its place relative to the parent as the parent moves.
+        if pos.version() >= 3 {
+            pos.set_reactive();
+        }
+        Some(pos)
     }
 
     fn mark_dirty(&mut self, t: Target) {
@@ -932,6 +1025,11 @@ impl State {
                 for id in tops {
                     self.mark_dirty(Target::Top(id));
                 }
+            }
+            "windows" => {
+                let ids: Vec<u64> = serde_json::from_str(rest).unwrap_or_default();
+                self.real_windows = Some(ids.into_iter().collect());
+                self.reclass();
             }
             "menu" => {
                 let (path, json) = rest.split_once(' ').unwrap_or((rest, "[]"));
@@ -1649,6 +1747,10 @@ fn main() -> Result<()> {
         strip_hover: None,
         last_press: None,
         no_grab: HashSet::new(),
+        real_windows: None,
+        first_seen: HashMap::new(),
+        last_windows: None,
+        started: Instant::now(),
         missing_since: None,
         loop_handle: event_loop.handle(),
         app_frontmost: false,
