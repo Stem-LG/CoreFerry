@@ -39,6 +39,24 @@ systemd-run --user --collect -E WAYLAND_DISPLAY=$WAYLAND_DISPLAY target/release/
 Options: `--ssh HOST`, `--vnc ADDR`, `--no-ctrl-cmd`, `--no-menubar`, `--radius PX`, `--popup-radius PX`.
 Set `FERRY_STATS=1` to log the update rate.
 
+## System Integrity Protection is off in the VM
+
+CoreFerry turns off SIP (System Integrity Protection) in the macOS VM, so the guest agent can be given
+the permissions it needs, such as Screen Recording and later Accessibility, with no clicks in System
+Settings. With SIP off, root can write those grants into macOS's privacy database (TCC). The VM is a
+sandbox you run for its apps, so CoreFerry trades SIP's protection inside the guest for setup with no
+prompts. The Linux host is not affected.
+
+- `scripts/disable-sip.sh [VM]` (host, VM stopped) sets `csr-active-config` to `0x0fef` in the VM's
+  OpenCore image, which applies it at every boot. `reims-ctl update-opencore`, or a change of graphics,
+  makes a new image and turns SIP back on, so run the script again after either. Pass `0` as the second
+  argument to turn SIP back on.
+- `guest/agent/grant.sh <App.app> [service]` (guest, as root) writes a TCC grant bound to the app's code
+  signature.
+
+The development VM also has a passwordless sudo rule for its user (`/etc/sudoers.d/coreferry`), so the
+host can run these steps over SSH.
+
 ## Known limits
 
 - Windows are cropped from the composited screen, so overlapping guest windows show through. Updates are
@@ -51,3 +69,11 @@ Set `FERRY_STATS=1` to log the update rate.
 The plan is a guest helper using ScreenCaptureKit (`desktopIndependentWindow`), which captures each window
 whole, without occlusion and at its own rate. It sends the frames' IOSurface IDs to the host. A new
 reims-vgpu API would export those surfaces as dma-bufs for zero-copy display on Wayland.
+
+Checked so far with `guest/agent` (`FerryProbe.app`, a fixed signed loader, runs `libferry.dylib`,
+whose code is in `probe.swift`):
+- ScreenCaptureKit captures a single window in the VM: Calculator's 230x408 window at about 57 frames/s.
+- The frames alternate between two IOSurfaces whose IDs stay the same for the whole stream.
+- reims-vgpu on the host sees those same IDs. With a log line added where it makes a texture from an
+  IOSurface, it shows a new 230x408 texture for surface 19 or 31 on every frame, so the host can find
+  each frame's pixels on its own GPU by IOSurface ID.
