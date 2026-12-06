@@ -52,6 +52,11 @@ func backingScale() -> CGFloat {
     NSScreen.main?.backingScaleFactor ?? 1
 }
 
+/// Logs how long a new window's stream takes to its first frame (FERRY_TIMING=1 in the agent's
+/// environment, or a file ~/CoreFerry/timing).
+let timing = ProcessInfo.processInfo.environment["FERRY_TIMING"] != nil
+    || FileManager.default.fileExists(atPath: NSHomeDirectory() + "/CoreFerry/timing")
+
 /// How many named frames the agent holds (Streamer.held); the stream's queue must be deeper.
 let heldFrames = 3
 
@@ -115,13 +120,24 @@ func onScreenOrigin(of frame: CGRect, on display: SCDisplay) -> CGPoint? {
     return (x, y) == (frame.minX, frame.minY) ? nil : CGPoint(x: x, y: y)
 }
 
-/// The Accessibility element of app `pid`'s window whose frame is `frame`, where the agent may
-/// see it (the Accessibility permission).
-func axWindow(pid: pid_t, frame: CGRect) -> AXUIElement? {
+/// The window server's id of an Accessibility window (private, but what every window manager
+/// for macOS uses).
+@_silgen_name("_AXUIElementGetWindow")
+func _AXUIElementGetWindow(_ element: AXUIElement, _ id: UnsafeMutablePointer<CGWindowID>) -> AXError
+
+/// The Accessibility element of app `pid`'s window `id`, else its window whose frame is `frame`,
+/// where the agent may see it (the Accessibility permission).
+func axWindow(pid: pid_t, frame: CGRect, id: CGWindowID? = nil) -> AXUIElement? {
     let app = AXUIElementCreateApplication(pid)
     var value: CFTypeRef?
     guard AXUIElementCopyAttributeValue(app, kAXWindowsAttribute as CFString, &value) == .success,
           let windows = value as? [AXUIElement] else { return nil }
+    if let id {
+        for win in windows {
+            var wid: CGWindowID = 0
+            if _AXUIElementGetWindow(win, &wid) == .success, wid == id { return win }
+        }
+    }
     for win in windows {
         var p: CFTypeRef?, sz: CFTypeRef?
         var pos = CGPoint.zero, size = CGSize.zero
@@ -155,8 +171,12 @@ func command(_ line: String) async {
     guard f.count == 2, let id = CGWindowID(f[1]),
           let content = try? await SCShareableContent.excludingDesktopWindows(true, onScreenWindowsOnly: false),
           let w = content.windows.first(where: { $0.windowID == id }),
-          let pid = w.owningApplication?.processID, let win = axWindow(pid: pid, frame: w.frame) else {
+          let pid = w.owningApplication?.processID else {
         fputs("command \(line): no such window\n", stderr)
+        return
+    }
+    guard let win = axWindow(pid: pid, frame: w.frame, id: id) else {
+        fputs("command \(line): no Accessibility element for it (trusted: \(AXIsProcessTrusted()))\n", stderr)
         return
     }
     switch f[0] {
@@ -205,8 +225,16 @@ final class WindowStream: NSObject, SCStreamOutput, SCStreamDelegate {
         queue = DispatchQueue(label: "frames-\(id)")
     }
 
+    /// When the stream was asked for, for the timing of its first frame (FERRY_TIMING).
+    var asked = Date()
+    var first = true
+
     func stream(_ stream: SCStream, didOutputSampleBuffer sb: CMSampleBuffer, of type: SCStreamOutputType) {
         guard type == .screen, let surf = completeSurface(sb) else { return }
+        if first {
+            first = false
+            if timing { fputs("window \(id): first frame \(Int(-asked.timeIntervalSinceNow * 1000)) ms after its stream was asked\n", stderr) }
+        }
         held.append(sb)
         if held.count > heldFrames { held.removeFirst() }
         say("frame \(id) \(IOSurfaceGetID(surf)) \(IOSurfaceGetWidth(surf)) \(IOSurfaceGetHeight(surf))")
@@ -222,6 +250,7 @@ final class WindowStream: NSObject, SCStreamOutput, SCStreamDelegate {
         guard let (filter, d) = streamFilter(for: w, content: content) else { return }
         let others = Set(overlapping(w, in: content).map(\.windowID))
         guard let s = stream else {
+            asked = Date()
             let s = SCStream(filter: filter, configuration: configuration(for: w, on: d), delegate: self)
             do {
                 try s.addStreamOutput(self, type: .screen, sampleHandlerQueue: queue)
@@ -264,9 +293,11 @@ final class Capturer {
     init(app: String) { self.app = app }
 
     func tick() async {
+        let t0 = Date()
         guard let content = try? await SCShareableContent.excludingDesktopWindows(false, onScreenWindowsOnly: true) else {
             return
         }
+        let listed = -t0.timeIntervalSinceNow
         let wins = captured(of: app, in: content)
         for (id, ws) in streams where ws.failed || !wins.contains(where: { $0.windowID == id }) {
             streams[id] = nil
@@ -274,6 +305,9 @@ final class Capturer {
         }
         for w in wins {
             let ws = streams[w.windowID] ?? WindowStream(id: w.windowID)
+            if timing && streams[w.windowID] == nil {
+                fputs("window \(w.windowID): seen, the window list took \(Int(listed * 1000)) ms\n", stderr)
+            }
             streams[w.windowID] = ws
             await ws.update(w, content: content)
         }

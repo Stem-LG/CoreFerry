@@ -194,7 +194,16 @@ struct Present {
     configured: bool,
     frame_pending: bool,
     dirty: bool,
+    /// When its guest window first showed: until its first captured frame comes (or
+    /// `CAPTURE_GRACE` passes), it is not drawn from the VNC screen, where a menu still fading in
+    /// shows what lies behind it.
+    born: Option<Instant>,
+    /// A redraw is set for the grace's end.
+    grace_timer: bool,
 }
+
+/// How long a new window waits for its first captured frame before drawing from the VNC screen.
+const CAPTURE_GRACE: Duration = Duration::from_millis(600);
 
 /// One of the app's normal windows, as an xdg toplevel.
 struct TopWin {
@@ -457,7 +466,7 @@ impl State {
                     content.0.set_desync();
                     self.tops.insert(
                         next.id,
-                        TopWin { window, p: Present::default(), guest: next.clone(), content, minimized: false },
+                        TopWin { window, p: Present { born: Some(Instant::now()), ..Present::default() }, guest: next.clone(), content, minimized: false },
                     );
                 }
             }
@@ -538,7 +547,7 @@ impl State {
         pos.set_offset(px - ax, py - ay);
         pos.set_constraint_adjustment(ConstraintAdjustment::None);
         let popup = Popup::new(main.window.xdg_surface(), &pos, qh, &self.compositor, &self.xdg_shell).ok()?;
-        Some(PopupWin { popup, p: Present::default(), guest, parent })
+        Some(PopupWin { popup, p: Present { born: Some(Instant::now()), ..Present::default() }, guest, parent })
     }
 
     fn mark_dirty(&mut self, t: Target) {
@@ -732,6 +741,32 @@ impl State {
             // The popup's surface shows the dma-buf itself.
             return;
         }
+        // A new window whose capture has not sent its first frame yet: a popup shows nothing
+        // until it does, a toplevel only its menu strip; a redraw is set for the grace's end.
+        let born = self.present_mut(t).and_then(|p| p.born);
+        let waiting = self.capture.is_some()
+            && own.is_none()
+            && !on_dma
+            && born.is_some_and(|b| b.elapsed() < CAPTURE_GRACE);
+        if waiting {
+            let p = self.present_mut(t).unwrap();
+            if !p.grace_timer {
+                p.grace_timer = true;
+                let left = CAPTURE_GRACE.saturating_sub(born.unwrap().elapsed());
+                let timer = calloop::timer::Timer::from_duration(left);
+                let _ = self.loop_handle.insert_source(timer, move |_, _, st: &mut State| {
+                    if let Some(p) = st.present_mut(t) {
+                        p.grace_timer = false;
+                    }
+                    st.mark_dirty(t);
+                    calloop::timer::TimeoutAction::Drop
+                });
+            }
+            if matches!(t, Target::Popup(_)) {
+                return;
+            }
+        }
+        let draw_window = |px: &mut [u32], dy: usize, mask: &CornerMask| if !waiting { draw_window(px, dy, mask) };
         if !on_dma {
             // A dma-buf frame of an old size: the window is drawn here until a new one comes.
             match &t {
