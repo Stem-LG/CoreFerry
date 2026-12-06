@@ -62,12 +62,13 @@ host can run these steps over SSH.
 
 ## Known limits
 
-- The main window's frames come from the guest agent (below); its menus, pop-overs and the menu-bar
-  strip are still cropped from the VNC screen, so other guest windows over a menu show through.
+- The menu-bar strip is still cropped from the VNC screen, and so is any window until its first
+  captured frame of the right size arrives (just after it opens or resizes).
 - The agent captures the window from its display, so it keeps the guest window whole on the
   display, moving it back (Accessibility) when it goes past an edge. A window larger than the guest
   display is cut.
-- The app's own windows that overlap its main window (a second document window) show in its frames.
+- Only one main window per app is shown; the app's other normal windows (a second document window)
+  stay in the guest, though they no longer show inside the main window's frames.
 - The display is drawn at 1x. Corners use a fixed radius rather than the window's real shape.
 - `upstream/` (reims-vgpu checkout, git-ignored) is reference material and the source build.
 
@@ -75,19 +76,25 @@ host can run these steps over SSH.
 
 - **Guest:** `guest/agent` (`FerryProbe.app`, a fixed signed loader holding the Screen Recording and
   Accessibility permissions, runs `libferry.dylib` from `agent.swift`). It captures the app's main
-  window with ScreenCaptureKit and prints each finished frame's IOSurface id. The filter is the
-  window's display with every other app left out, cropped to the window. A filter that names the
-  window or its app makes macOS replace its traffic lights with a "being shared" capsule. The agent
-  holds its last three frames so a surface is not drawn into again while the host reads it.
+  windows with ScreenCaptureKit, one stream per window (main window, menus, pop-overs), and prints
+  each finished frame's IOSurface id. Each filter is the window's display with every other window
+  of the app's and every other app's left out, cropped to the window, so neither other apps nor the
+  app's own overlapping windows show in it. A filter that names the window or its app makes macOS
+  replace its traffic lights with a "being shared" capsule. The agent holds its last three frames
+  per window so a surface is not drawn into again while the host reads it.
 - **Host:** `patches/reims-vgpu-surface-reads.patch` makes reims-vgpu serve reads of single IOSurfaces
   by id on a Unix socket (`REIMS_VGPU_SURFACE_SOCKET` in QEMU's environment, set with
   `reims-ctl set mac --env REIMS_VGPU_SURFACE_SOCKET=$XDG_RUNTIME_DIR/coreferry-surfaces.sock`). A read
-  draws the surface's latest texture into a BGRA8 texture of its size and returns the pixels, in
-  1-8 ms. reims-vgpu keeps its own reference to textures over the surfaces asked for, because
+  draws the surface's latest texture on the GPU into a BGRA8 texture of its size. The client either
+  gets the pixels back over the socket, in 1-8 ms, or names a slot: then the texture is a linear
+  dma-buf the read draws into, and its fd is passed over the socket (`SCM_RIGHTS`) whenever the
+  slot is made or remade for a new size. reims-vgpu keeps its own reference to textures over the surfaces asked for, because
   WindowServer often destroys its texture before the host asks.
-- **ferry-proto:** `src/capture.rs` starts the agent over SSH and draws the main window from those
-  frames, skipping to the newest. Measured: 90-100 frames/s for a 230x408 window, against 35-56 for
-  the VNC path. Frames only come when the window changes.
-
-Next: hand the frames to Wayland as dma-bufs (zero copy), and give menus and pop-overs their own
-captures.
+- **ferry-proto:** `src/capture.rs` starts the agent over SSH and reads each window's newest frame,
+  skipping the ones it was too slow for. Where the compositor has `zwp_linux_dmabuf_v1`, each window
+  has three dma-buf slots (`src/main.rs`): a frame is attached as it is, as a `wl_buffer` on the main
+  window's content subsurface (below the menu strip) or on the popup's surface, so no pixel of it
+  reaches the CPU on the host. A slot is reused once the compositor releases its buffer. Without
+  the protocol, or with `FERRY_NO_DMABUF=1`, the pixels are copied into shm buffers.
+- Measured: 90-100 frames/s for Calculator (230x408), 60-100 for Safari (1324x941), against 35-56
+  for the VNC path. Frames only come when the window changes.

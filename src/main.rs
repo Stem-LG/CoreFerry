@@ -22,15 +22,18 @@ use rfb::{Framebuffer, Rect};
 use smithay_client_toolkit::{
     compositor::{CompositorHandler, CompositorState, FrameCallbackData},
     delegate_registry,
+    dmabuf::{DmabufFeedback, DmabufHandler, DmabufState},
+    subcompositor::SubcompositorState,
     output::{OutputHandler, OutputState},
     reexports::{
         calloop::{self, EventLoop},
         calloop_wayland_source::WaylandSource,
         client::{
             globals::registry_queue_init,
-            protocol::{wl_keyboard, wl_output, wl_pointer, wl_seat, wl_shm, wl_surface},
-            Connection, QueueHandle,
+            protocol::{wl_buffer, wl_keyboard, wl_output, wl_pointer, wl_seat, wl_shm, wl_subsurface, wl_surface},
+            Connection, Proxy as _, QueueHandle,
         },
+        protocols::wp::linux_dmabuf::zv1::client::{zwp_linux_buffer_params_v1, zwp_linux_dmabuf_feedback_v1},
         protocols::xdg::shell::client::xdg_positioner::{Anchor, ConstraintAdjustment, Gravity},
     },
     registry::{ProvidesRegistryState, RegistryState},
@@ -78,7 +81,8 @@ enum Msg {
     Frame(Rect),
     /// The on-screen windows, and the app's windows that are not on screen (minimized).
     Windows(Vec<GuestWindow>, Vec<u64>),
-    WindowFrame,
+    /// A new captured frame of a guest window.
+    Captured(capture::Frame),
 }
 
 struct Opts {
@@ -190,7 +194,25 @@ struct MainWin {
     window: Window,
     p: Present,
     guest: GuestWindow,
+    /// The Mac window's own frames, as dma-bufs, on a subsurface below the menu strip.
+    content: (wl_subsurface::WlSubsurface, wl_surface::WlSurface),
 }
+
+/// A guest window's dma-buf frames on Wayland (`capture::Frame::DmaBuf`).
+#[derive(Default)]
+struct DmaWin {
+    /// Each slot's buffer, its size, and its dma-buf (kept while the buffer lives).
+    buffers: HashMap<u32, (wl_buffer::WlBuffer, (u32, u32), std::os::fd::OwnedFd)>,
+    /// The slot shown, and its size.
+    shown: Option<(u32, (u32, u32))>,
+    /// The shown slot's buffer was released while still shown: free the slot once it is replaced.
+    released_early: bool,
+}
+
+/// DRM_FORMAT_ARGB8888: B, G, R, A bytes, as reims-vgpu's BGRA8 dma-bufs are.
+const DRM_FORMAT_ARGB8888: u32 = u32::from_le_bytes(*b"AR24");
+/// DRM_FORMAT_MOD_LINEAR.
+const DRM_MOD_LINEAR: u64 = 0;
 
 struct PopupWin {
     popup: Popup,
@@ -209,6 +231,9 @@ struct State {
     output_state: OutputState,
     compositor: CompositorState,
     xdg_shell: XdgShell,
+    subcompositor: SubcompositorState,
+    /// The compositor's dma-buf protocol, where it has one CoreFerry uses.
+    dmabuf: Option<DmabufState>,
     shm: Shm,
     pool: SlotPool,
     conn: Connection,
@@ -216,8 +241,14 @@ struct State {
 
     opts: Opts,
     fb: Arc<Mutex<Framebuffer>>,
-    /// The main window's own frames, where capture runs (`capture`).
-    window_frame: Arc<Mutex<Option<capture::WindowFrame>>>,
+    /// The app's windows' own frames, where capture runs (`capture`) and they come as pixels.
+    window_frames: Arc<Mutex<capture::WindowFrames>>,
+    /// The capture, where it runs: its dma-buf slots are released through it.
+    capture: Option<capture::Capture>,
+    /// The windows' dma-buf frames, by guest window id.
+    dma: HashMap<u64, DmaWin>,
+    /// Which window's slot each dma-buf `wl_buffer` is.
+    dma_buffers: HashMap<smithay_client_toolkit::reexports::client::backend::ObjectId, (u64, u32)>,
     input: rfb::Input,
     window_mask: CornerMask,
     popup_mask: CornerMask,
@@ -286,7 +317,7 @@ impl State {
     }
 
     fn target_of(&self, s: &wl_surface::WlSurface) -> Option<Target> {
-        if self.main.as_ref().is_some_and(|m| m.window.wl_surface() == s) {
+        if self.main.as_ref().is_some_and(|m| m.window.wl_surface() == s || &m.content.1 == s) {
             return Some(Target::Main);
         }
         self.popups.iter().find(|(_, p)| p.popup.wl_surface() == s).map(|(id, _)| Target::Popup(*id))
@@ -342,6 +373,14 @@ impl State {
             return;
         };
         self.missing_since = None;
+        self.window_frames.lock().unwrap().retain(|id, _| wins.iter().any(|w| w.id == *id));
+        let gone: Vec<u64> = self.dma.keys().filter(|id| !wins.iter().any(|w| w.id == **id)).copied().collect();
+        for id in gone {
+            for (buffer, _, _) in self.dma.remove(&id).unwrap().buffers.into_values() {
+                self.dma_buffers.remove(&buffer.id());
+                buffer.destroy();
+            }
+        }
         self.app_frontmost = wins.iter().find(|w| w.layer == 0).is_some_and(|w| w.pid == next.pid);
 
         match &mut self.main {
@@ -373,7 +412,10 @@ impl State {
                 window.set_app_id(desktop::app_id(&self.opts.app));
                 window.commit();
                 eprintln!("ferry: showing {} window {} at {:?}", next.app, next.id, next.rect);
-                self.main = Some(MainWin { window, p: Present::default(), guest: next.clone() });
+                let content = self.subcompositor.create_subsurface(window.wl_surface().clone(), qh);
+                content.0.set_position(0, self.strip_h());
+                content.0.set_desync();
+                self.main = Some(MainWin { window, p: Present::default(), guest: next.clone(), content });
             }
         }
 
@@ -441,25 +483,126 @@ impl State {
         }
     }
 
-    /// Whether the main window draws from its own captured frames rather than the VNC screen.
-    fn main_captured(&self) -> bool {
-        let Some(m) = &self.main else { return false };
-        self.window_frame.lock().unwrap().as_ref().is_some_and(|f| {
-            f.window == m.guest.id && (f.fb.width as i32, f.fb.height as i32) == (m.guest.rect.w, m.guest.rect.h)
-        })
+    /// Whether guest window `g` draws from its own captured frame rather than the VNC screen: one
+    /// of its current size.
+    fn captured(&self, g: &GuestWindow) -> bool {
+        self.dma_shown(g)
+            || self
+                .window_frames
+                .lock()
+                .unwrap()
+                .get(&g.id)
+                .is_some_and(|f| (f.width as i32, f.height as i32) == (g.rect.w, g.rect.h))
+    }
+
+    /// Whether guest window `g` shows a dma-buf frame of its current size.
+    fn dma_shown(&self, g: &GuestWindow) -> bool {
+        self.dma
+            .get(&g.id)
+            .and_then(|d| d.shown)
+            .is_some_and(|(_, (w, h))| (w as i32, h as i32) == (g.rect.w, g.rect.h))
+    }
+
+    /// A new captured frame of a guest window: shown at once where it is a dma-buf, else redrawn.
+    fn on_captured(&mut self, frame: capture::Frame) {
+        let id = match frame {
+            capture::Frame::Pixels { window } => window,
+            capture::Frame::DmaBuf { window, slot, size, stride, fd } => {
+                if !self.show_dma(window, slot, size, stride, fd) {
+                    if let Some(c) = &self.capture {
+                        c.release(window, slot);
+                    }
+                }
+                return;
+            }
+        };
+        if self.main.as_ref().is_some_and(|m| m.guest.id == id) {
+            self.mark_dirty(Target::Main);
+        } else if self.popups.contains_key(&id) {
+            self.mark_dirty(Target::Popup(id));
+        }
+    }
+
+    /// Shows dma-buf slot `slot` of guest window `window` on the surface that shows the window
+    /// (the main window's content subsurface, or its popup): whether it did. The slot is the
+    /// compositor's from here until its buffer's release.
+    fn show_dma(&mut self, window: u64, slot: u32, size: (u32, u32), stride: u32,
+                fd: Option<std::os::fd::OwnedFd>) -> bool {
+        let qh = self.qh.clone();
+        let (surface, rect, is_main) = if let Some(m) = self.main.as_ref().filter(|m| m.guest.id == window) {
+            (m.content.1.clone(), m.guest.rect, true)
+        } else if let Some(p) = self.popups.get(&window).filter(|p| p.p.configured) {
+            (p.popup.wl_surface().clone(), p.guest.rect, false)
+        } else {
+            return false;
+        };
+        if (size.0 as i32, size.1 as i32) != (rect.w, rect.h) {
+            return false; // a frame of the window's old size: the VNC crop shows it meanwhile
+        }
+        let d = self.dma.entry(window).or_default();
+        if let Some(fd) = fd {
+            let Some(params) = self.dmabuf.as_ref().and_then(|s| s.create_params(&qh).ok()) else { return false };
+            use std::os::fd::AsFd as _;
+            params.add(fd.as_fd(), 0, 0, stride, DRM_MOD_LINEAR);
+            let (buffer, _) = params.create_immed(size.0 as i32, size.1 as i32, DRM_FORMAT_ARGB8888,
+                                                  zwp_linux_buffer_params_v1::Flags::empty(), &qh);
+            self.dma_buffers.insert(buffer.id(), (window, slot));
+            if let Some((old, _, _)) = d.buffers.insert(slot, (buffer, size, fd)) {
+                self.dma_buffers.remove(&old.id());
+                old.destroy();
+            }
+        }
+        let Some((buffer, _, _)) = d.buffers.get(&slot) else { return false };
+        let was_shown = d.shown.is_some();
+        if let Some((old, _)) = d.shown.filter(|&(old, _)| old != slot) {
+            if std::mem::take(&mut d.released_early) {
+                if let Some(c) = &self.capture {
+                    c.release(window, old);
+                }
+            }
+        }
+        d.released_early = false;
+        d.shown = Some((slot, size));
+        surface.attach(Some(buffer), 0, 0);
+        surface.damage_buffer(0, 0, size.0 as i32, size.1 as i32);
+        surface.commit();
+        if is_main && !was_shown {
+            // The main surface stops drawing the window: it shows on the subsurface now.
+            self.mark_dirty(Target::Main);
+        }
+        true
+    }
+
+    /// Takes guest window `window`'s dma-buf frame off `surface` (its size changed, or it went).
+    fn hide_dma(&mut self, window: u64, surface: &wl_surface::WlSurface) {
+        if let Some(d) = self.dma.get_mut(&window) {
+            if let Some((slot, _)) = d.shown.take() {
+                if std::mem::take(&mut d.released_early) {
+                    if let Some(c) = &self.capture {
+                        c.release(window, slot);
+                    }
+                }
+                surface.attach(None, 0, 0);
+                surface.commit();
+            }
+        }
     }
 
     fn on_frame(&mut self, damage: Rect) {
         let strip = self.strip_h();
-        let captured = self.main_captured();
+        let captured = self.main.as_ref().is_some_and(|m| self.captured(&m.guest));
         if let Some(m) = &self.main {
             let menubar_live = strip > 0 && self.app_frontmost && damage.y < strip;
             if (!captured && damage.intersects(&m.guest.rect)) || menubar_live {
                 self.mark_dirty(Target::Main);
             }
         }
-        let hit: Vec<u64> =
-            self.popups.iter().filter(|(_, p)| damage.intersects(&p.guest.rect)).map(|(id, _)| *id).collect();
+        let hit: Vec<u64> = self
+            .popups
+            .iter()
+            .filter(|(_, p)| damage.intersects(&p.guest.rect) && !self.captured(&p.guest))
+            .map(|(id, _)| *id)
+            .collect();
         for id in hit {
             self.mark_dirty(Target::Popup(id));
         }
@@ -496,11 +639,49 @@ impl State {
             return;
         }
         let strip = self.strip_h() as usize;
-        let main_id = self.main.as_ref().map(|m| m.guest.id);
-        let guest_rect = match &t {
-            Target::Main => self.main.as_ref().unwrap().guest.rect,
-            Target::Popup(id) => self.popups[id].guest.rect,
+        let (guest_id, guest_rect) = match &t {
+            Target::Main => (self.main.as_ref().unwrap().guest.id, self.main.as_ref().unwrap().guest.rect),
+            Target::Popup(id) => (*id, self.popups[id].guest.rect),
         };
+        // The window's own captured frame, where there is one of its size: whole, even where other
+        // guest windows cover it.
+        let frames = self.window_frames.clone();
+        let frames = frames.lock().unwrap();
+        let own = frames
+            .get(&guest_id)
+            .filter(|f| (f.width as i32, f.height as i32) == (guest_rect.w, guest_rect.h));
+        // A frame shown as a dma-buf is the compositor's to draw: nothing here.
+        let guest = GuestWindow { id: guest_id, pid: 0, app: String::new(), layer: 0, rect: guest_rect };
+        let on_dma = self.dma_shown(&guest);
+        // A captured frame carries the window's shape in its alpha; the VNC crop is rounded here.
+        let draw_window = |px: &mut [u32], dy: usize, mask: &CornerMask| match own {
+            _ if on_dma => {}
+            Some(f) => paint::copy(px, w as usize, 0, dy, f),
+            None => paint::blit(px, w as usize, 0, dy, &fb, guest_rect, Some(mask), [true; 4]),
+        };
+        if on_dma && matches!(t, Target::Popup(_)) {
+            // The popup's surface shows the dma-buf itself.
+            return;
+        }
+        if !on_dma {
+            // A dma-buf frame of an old size: the window is drawn here until a new one comes.
+            match &t {
+                Target::Main => {
+                    let content = self.main.as_ref().unwrap().content.1.clone();
+                    self.hide_dma(guest_id, &content);
+                }
+                Target::Popup(_) => {
+                    if let Some(d) = self.dma.get_mut(&guest_id) {
+                        // The shm buffer below replaces it.
+                        if let (Some((slot, _)), true) = (d.shown.take(), std::mem::take(&mut d.released_early)) {
+                            if let Some(c) = &self.capture {
+                                c.release(guest_id, slot);
+                            }
+                        }
+                    }
+                }
+            }
+        }
         let present = match &t {
             Target::Main => &mut self.main.as_mut().unwrap().p,
             Target::Popup(id) => &mut self.popups.get_mut(id).unwrap().p,
@@ -540,21 +721,14 @@ impl State {
                     }
                     paint::round(px, w as usize, 0, 0, sw, strip, &self.strip_mask, [true, true, false, false]);
                 }
-                let captured = self.window_frame.lock().unwrap();
-                match captured.as_ref().filter(|f| {
-                    Some(f.window) == main_id && (f.fb.width as i32, f.fb.height as i32) == (g.w, g.h)
-                }) {
-                    // The window's own frame: whole, even where other guest windows cover it.
-                    Some(f) => paint::blit(px, w as usize, 0, strip, &f.fb, Rect { x: 0, y: 0, w: g.w, h: g.h },
-                                           Some(&self.window_mask), [true; 4]),
-                    None => paint::blit(px, w as usize, 0, strip, &fb, g, Some(&self.window_mask), [true; 4]),
-                }
+                let _ = g;
+                draw_window(px, strip, &self.window_mask);
             }
             Target::Popup(_) => {
-                let g = guest_rect;
-                paint::blit(px, w as usize, 0, 0, &fb, g, Some(&self.popup_mask), [true; 4]);
+                draw_window(px, 0, &self.popup_mask);
             }
         }
+        drop(frames);
         drop(fb);
 
         surface.damage_buffer(0, 0, w as i32, h as i32);
@@ -573,6 +747,8 @@ impl State {
         for ev in events {
             let Some(target) = self.target_of(&ev.surface) else { continue };
             let (x, y) = ev.position;
+            // The main window's content subsurface sits below the menu strip.
+            let y = if self.main.as_ref().is_some_and(|m| m.content.1 == ev.surface) { y + self.strip_h() as f64 } else { y };
             match ev.kind {
                 PointerEventKind::Enter { .. } => {
                     if let Some(p) = &self.pointer {
@@ -780,6 +956,28 @@ impl PointerHandler for State {
     }
 }
 
+impl DmabufHandler for State {
+    fn dmabuf_state(&mut self) -> &mut DmabufState {
+        self.dmabuf.as_mut().expect("dma-buf protocol")
+    }
+    fn dmabuf_feedback(&mut self, _: &Connection, _: &QueueHandle<Self>,
+                       _: &zwp_linux_dmabuf_feedback_v1::ZwpLinuxDmabufFeedbackV1, _: DmabufFeedback) {}
+    fn created(&mut self, _: &Connection, _: &QueueHandle<Self>,
+               _: &zwp_linux_buffer_params_v1::ZwpLinuxBufferParamsV1, _: wl_buffer::WlBuffer) {}
+    fn failed(&mut self, _: &Connection, _: &QueueHandle<Self>, _: &zwp_linux_buffer_params_v1::ZwpLinuxBufferParamsV1) {
+        eprintln!("ferry: the compositor refused a dma-buf");
+    }
+    fn released(&mut self, _: &Connection, _: &QueueHandle<Self>, buffer: &wl_buffer::WlBuffer) {
+        if let (Some(&(window, slot)), Some(c)) = (self.dma_buffers.get(&buffer.id()), &self.capture) {
+            // The slot shown stays busy: it is released when the next frame replaces it.
+            match self.dma.get_mut(&window) {
+                Some(d) if d.shown.is_some_and(|(s, _)| s == slot) => d.released_early = true,
+                _ => c.release(window, slot),
+            }
+        }
+    }
+}
+
 impl ShmHandler for State {
     fn shm_state(&mut self) -> &mut Shm {
         &mut self.shm
@@ -816,21 +1014,30 @@ fn main() -> Result<()> {
             }
         });
     }
-    let window_frame = Arc::new(Mutex::new(None));
-    if let Some(socket) = &opts.surfaces {
-        let frame_tx = tx.clone();
-        match capture::start(&opts.ssh, &opts.app, socket, window_frame.clone(), move || {
-            let _ = frame_tx.send(Msg::WindowFrame);
-        }) {
-            Ok(()) => eprintln!("ferry: per-window frames from {socket}"),
-            Err(e) => eprintln!("ferry: no per-window frames ({e:#}); drawing from the VM's screen"),
-        }
-    }
-    spawn_watcher(&opts.ssh, &opts.app, tx)?;
+    let window_frames = Arc::new(Mutex::new(capture::WindowFrames::new()));
 
     let conn = Connection::connect_to_env().context("connecting to Wayland")?;
     let (globals, queue) = registry_queue_init(&conn)?;
     let qh = queue.handle();
+    let dmabuf = if std::env::var_os("FERRY_NO_DMABUF").is_some() {
+        None
+    } else {
+        Some(DmabufState::new(&globals, &qh)).filter(|d| d.version().is_some())
+    };
+    let mut capture = None;
+    if let Some(socket) = &opts.surfaces {
+        let frame_tx = tx.clone();
+        match capture::start(&opts.ssh, &opts.app, socket, dmabuf.is_some(), window_frames.clone(), move |f| {
+            let _ = frame_tx.send(Msg::Captured(f));
+        }) {
+            Ok(c) => {
+                eprintln!("ferry: per-window frames from {socket}");
+                capture = Some(c);
+            }
+            Err(e) => eprintln!("ferry: no per-window frames ({e:#}); drawing from the VM's screen"),
+        }
+    }
+    spawn_watcher(&opts.ssh, &opts.app, tx)?;
     WaylandSource::new(conn.clone(), queue).insert(event_loop.handle()).map_err(|e| anyhow::anyhow!("{e}"))?;
     event_loop
         .handle()
@@ -838,7 +1045,7 @@ fn main() -> Result<()> {
             if let calloop::channel::Event::Msg(m) = ev {
                 match m {
                     Msg::Frame(r) => state.on_frame(r),
-                    Msg::WindowFrame => state.mark_dirty(Target::Main),
+                    Msg::Captured(f) => state.on_captured(f),
                     Msg::Windows(w, hidden) => {
                         let qh = state.qh.clone();
                         state.on_windows(&qh, w, hidden)
@@ -854,8 +1061,15 @@ fn main() -> Result<()> {
         registry_state: RegistryState::new(&globals),
         seat_state: SeatState::new(&globals, &qh),
         output_state: OutputState::new(&globals, &qh),
+        subcompositor: SubcompositorState::bind(
+            CompositorState::bind(&globals, &qh).context("wl_compositor")?.wl_compositor().clone(),
+            &globals,
+            &qh,
+        )
+        .context("wl_subcompositor")?,
         compositor: CompositorState::bind(&globals, &qh).context("wl_compositor")?,
         xdg_shell: XdgShell::bind(&globals, &qh).context("xdg_wm_base")?,
+        dmabuf,
         shm,
         pool,
         conn,
@@ -865,7 +1079,10 @@ fn main() -> Result<()> {
         strip_mask: CornerMask::new(10),
         opts,
         fb,
-        window_frame,
+        window_frames,
+        capture,
+        dma: HashMap::new(),
+        dma_buffers: HashMap::new(),
         input,
         main: None,
         popups: HashMap::new(),

@@ -1,14 +1,13 @@
 // CoreFerry guest agent, built as libferry.dylib and run by FerryProbe.app (loader.c), which holds
 // the Screen Recording permission.
 //
-// It captures an app's main window with ScreenCaptureKit (its display without every other app,
-// cropped to the window: see streamFilter) and names each finished frame's IOSurface on stdout. The host
+// It captures each of an app's windows (its main window, menus, pop-overs) with ScreenCaptureKit,
+// each alone (its display without every other window, cropped to it: see streamFilter), and names
+// each finished frame's IOSurface on stdout. The host
 // reads that surface's pixels straight from reims-vgpu by its id, so no pixels cross here.
 //
 //   open FerryProbe.app --args --stream <App Name>
-//       one line per frame:   frame <window id> <surface id> <width> <height>
-//       and when it changes:  window <window id> <x> <y> <width> <height>   (points)
-//                             gone                                          (no window to capture)
+//       one line per frame of each window:   frame <window id> <surface id> <width> <height>
 //   open FerryProbe.app --args <App Name> [seconds]
 //       the probe: prints each frame's surface, then a summary.
 import AppKit
@@ -19,9 +18,13 @@ import Foundation
 import IOSurface
 import ScreenCaptureKit
 
+/// Writes one line to stdout; each window's stream calls it on its own queue.
+let sayLock = NSLock()
 func say(_ s: String) {
+    sayLock.lock()
     fputs(s + "\n", stdout)
     fflush(stdout)
+    sayLock.unlock()
 }
 
 /// The IOSurface of a complete frame, or nil for idle, blank and other frames that carry no new
@@ -67,19 +70,18 @@ func configuration(for w: SCWindow) -> SCStreamConfiguration {
 
 // MARK: - Streaming
 
-/// The capture filter for a window of `app`: its display, without every other app's windows,
-/// cropped to the window (`sourceRect`). macOS replaces the traffic lights of a window captured by
-/// a filter that names it or its app (desktopIndependentWindow, display including) with a "being
-/// shared" capsule; one that only excludes the others leaves them. Other apps' windows are left
-/// out, so they never cover it; the app's own windows over it show.
-func streamFilter(app: String, window w: SCWindow, content: SCShareableContent) -> (SCContentFilter, SCDisplay, Set<pid_t>)? {
+/// The capture filter for window `w`: its display, without every other window (other apps', the
+/// app's own, the desktop's), so the stream shows `w` alone. macOS replaces the traffic lights of
+/// a window captured by a filter that names it or its app (desktopIndependentWindow, display
+/// including) with a "being shared" capsule; one that only excludes the others leaves them.
+func streamFilter(for w: SCWindow, content: SCShareableContent) -> (SCContentFilter, SCDisplay)? {
     let center = CGPoint(x: w.frame.midX, y: w.frame.midY)
-    guard let display = content.displays.first(where: { $0.frame.contains(center) }) ?? content.displays.first else {
+    guard let display = content.displays.first(where: { $0.frame.contains(center) })
+        ?? content.displays.first(where: { $0.frame.intersects(w.frame) }) ?? content.displays.first else {
         return nil
     }
-    let others = content.applications.filter { $0.applicationName != app }
-    let filter = SCContentFilter(display: display, excludingApplications: others, exceptingWindows: [])
-    return (filter, display, Set(others.map(\.processID)))
+    let others = content.windows.filter { $0.windowID != w.windowID }
+    return (SCContentFilter(display: display, excludingWindows: others), display)
 }
 
 func configuration(for w: SCWindow, on display: SCDisplay) -> SCStreamConfiguration {
@@ -127,39 +129,72 @@ func moveWindow(pid: pid_t, frame: CGRect, to origin: CGPoint) -> Bool {
     return false
 }
 
-final class Streamer: NSObject, SCStreamOutput, SCStreamDelegate {
-    let app: String
+/// The windows of an app worth a stream: its on-screen windows of a real size, menus and pop-overs
+/// (higher layers) included.
+func captured(of app: String, in content: SCShareableContent) -> [SCWindow] {
+    content.windows.filter {
+        $0.owningApplication?.applicationName == app && $0.isOnScreen && $0.windowLayer >= 0
+            && $0.frame.width > 4 && $0.frame.height > 4
+    }
+}
+
+/// One window's stream.
+final class WindowStream: NSObject, SCStreamOutput, SCStreamDelegate {
+    let id: CGWindowID
     var stream: SCStream?
-    /// What the running stream captures: the window, its display and the apps left out.
-    var window: SCWindow?
+    /// What the running stream captures: the window's frame, its display and the windows left out.
+    var frame: CGRect = .null
     var display: CGDirectDisplayID = 0
-    var excluded = Set<pid_t>()
-    /// The window's last told frame, in points.
-    var told: CGRect = .null
-    /// Ticks the window's frame has stayed the same: a window past the display's edge is moved
-    /// back once it is still, not while a drag moves it.
-    var still = 0
-    var warnedAX = false
-    let queue = DispatchQueue(label: "frames")
-    /// The window id frames are named with, read on the frames' queue.
-    var windowID: CGWindowID = 0
+    var excluded = Set<CGWindowID>()
+    let queue: DispatchQueue
     /// The last frames named, held on the frames' queue: ScreenCaptureKit draws the next frame into
     /// a surface as soon as its sample buffer is let go of, so holding these keeps each named
-    /// surface untouched while the host reads it ([`heldFrames`] frames on).
+    /// surface untouched while the host reads it (`heldFrames` frames on).
     var held: [CMSampleBuffer] = []
+    var failed = false
 
-    init(app: String) { self.app = app }
+    init(id: CGWindowID) {
+        self.id = id
+        queue = DispatchQueue(label: "frames-\(id)")
+    }
 
     func stream(_ stream: SCStream, didOutputSampleBuffer sb: CMSampleBuffer, of type: SCStreamOutputType) {
         guard type == .screen, let surf = completeSurface(sb) else { return }
         held.append(sb)
         if held.count > heldFrames { held.removeFirst() }
-        say("frame \(windowID) \(IOSurfaceGetID(surf)) \(IOSurfaceGetWidth(surf)) \(IOSurfaceGetHeight(surf))")
+        say("frame \(id) \(IOSurfaceGetID(surf)) \(IOSurfaceGetWidth(surf)) \(IOSurfaceGetHeight(surf))")
     }
 
     func stream(_ stream: SCStream, didStopWithError error: Error) {
-        fputs("stream stopped: \(error)\n", stderr)
-        Task { await self.stop() }
+        fputs("stream of window \(id) stopped: \(error)\n", stderr)
+        failed = true
+    }
+
+    /// Starts the stream, or brings its filter and crop up to date with `w`.
+    func update(_ w: SCWindow, content: SCShareableContent) async {
+        guard let (filter, d) = streamFilter(for: w, content: content) else { return }
+        let others = Set(content.windows.map(\.windowID)).subtracting([id])
+        guard let s = stream else {
+            let s = SCStream(filter: filter, configuration: configuration(for: w, on: d), delegate: self)
+            do {
+                try s.addStreamOutput(self, type: .screen, sampleHandlerQueue: queue)
+                try await s.startCapture()
+                stream = s
+                (frame, display, excluded) = (w.frame, d.displayID, others)
+            } catch {
+                fputs("capture of window \(id) refused: \(error)\n", stderr)
+                failed = true
+            }
+            return
+        }
+        if d.displayID != display || others != excluded {
+            (display, excluded) = (d.displayID, others)
+            try? await s.updateContentFilter(filter)
+        }
+        if w.frame != frame {
+            frame = w.frame
+            try? await s.updateConfiguration(configuration(for: w, on: d))
+        }
     }
 
     func stop() async {
@@ -167,75 +202,59 @@ final class Streamer: NSObject, SCStreamOutput, SCStreamDelegate {
             stream = nil
             try? await s.stopCapture()
         }
-        window = nil
     }
+}
 
-    /// Follows the app's main window: starts the stream on it, moves and resizes the crop with
-    /// it, keeps every other app (new ones too) out of the filter, and stops where there is none.
+/// Streams every window of an app, each on its own, and keeps its main window whole on the display.
+final class Capturer {
+    let app: String
+    var streams: [CGWindowID: WindowStream] = [:]
+    /// The main window's frame at the last tick, and how many ticks it has stayed: a window past
+    /// the display's edge is moved back once it is still, not while a drag moves it.
+    var mainFrame: CGRect = .null
+    var still = 0
+    var warnedAX = false
+
+    init(app: String) { self.app = app }
+
     func tick() async {
         guard let content = try? await SCShareableContent.excludingDesktopWindows(false, onScreenWindowsOnly: true) else {
             return
         }
-        guard let w = mainWindow(of: app, in: content) else {
-            if window != nil {
-                await stop()
-                told = .null
-                say("gone")
-            }
-            return
+        let wins = captured(of: app, in: content)
+        for (id, ws) in streams where ws.failed || !wins.contains(where: { $0.windowID == id }) {
+            streams[id] = nil
+            await ws.stop()
         }
-        if w.frame == told {
-            still += 1
-        } else {
-            still = 0
+        for w in wins {
+            let ws = streams[w.windowID] ?? WindowStream(id: w.windowID)
+            streams[w.windowID] = ws
+            await ws.update(w, content: content)
         }
-        // Only what is on the guest's display is captured, and the Linux window shows the guest
-        // window wherever it is: keep it whole on the display.
-        if still >= 2, let d = content.displays.first(where: { $0.frame.intersects(w.frame) }) ?? content.displays.first,
-           let origin = onScreenOrigin(of: w.frame, on: d), let pid = w.owningApplication?.processID {
-            if !moveWindow(pid: pid, frame: w.frame, to: origin), !warnedAX {
-                warnedAX = true
-                fputs("cannot move window \(w.windowID) on screen (Accessibility trusted: \(AXIsProcessTrusted()))\n", stderr)
-            }
-            still = 0
+        keepOnScreen(content)
+    }
+
+    /// Only what is on the guest's display is captured, and the Linux window shows the guest window
+    /// wherever it is: keep the main window whole on the display.
+    func keepOnScreen(_ content: SCShareableContent) {
+        guard let w = mainWindow(of: app, in: content) else { return }
+        still = w.frame == mainFrame ? still + 1 : 0
+        mainFrame = w.frame
+        guard still >= 2, let d = content.displays.first(where: { $0.frame.intersects(w.frame) }) ?? content.displays.first,
+              let origin = onScreenOrigin(of: w.frame, on: d), let pid = w.owningApplication?.processID else { return }
+        if !moveWindow(pid: pid, frame: w.frame, to: origin), !warnedAX {
+            warnedAX = true
+            fputs("cannot move window \(w.windowID) on screen (Accessibility trusted: \(AXIsProcessTrusted()))\n", stderr)
         }
-        if w.frame != told {
-            told = w.frame
-            say("window \(w.windowID) \(Int(w.frame.minX)) \(Int(w.frame.minY)) \(Int(w.frame.width)) \(Int(w.frame.height))")
-        }
-        guard let (filter, d, others) = streamFilter(app: app, window: w, content: content) else { return }
-        queue.sync { windowID = w.windowID }
-        if let s = stream, let current = window {
-            if d.displayID != display || others != excluded {
-                display = d.displayID
-                excluded = others
-                try? await s.updateContentFilter(filter)
-            }
-            if current.frame != w.frame || current.windowID != w.windowID {
-                window = w
-                try? await s.updateConfiguration(configuration(for: w, on: d))
-            }
-            return
-        }
-        let s = SCStream(filter: filter, configuration: configuration(for: w, on: d), delegate: self)
-        do {
-            try s.addStreamOutput(self, type: .screen, sampleHandlerQueue: queue)
-            try await s.startCapture()
-            stream = s
-            window = w
-            display = d.displayID
-            excluded = others
-        } catch {
-            fputs("capture of window \(w.windowID) refused: \(error)\n", stderr)
-        }
+        still = 0
     }
 }
 
 func streamApp(_ app: String) async -> Never {
-    let streamer = Streamer(app: app)
+    let capturer = Capturer(app: app)
     while true {
-        await streamer.tick()
-        try? await Task.sleep(nanoseconds: 100_000_000)
+        await capturer.tick()
+        try? await Task.sleep(nanoseconds: 50_000_000)
     }
 }
 

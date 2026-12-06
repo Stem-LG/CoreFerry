@@ -1,3 +1,18 @@
+diff --git a/crates/reims-vgpu/Cargo.toml b/crates/reims-vgpu/Cargo.toml
+index 1727525d8..84d254ef6 100644
+--- a/crates/reims-vgpu/Cargo.toml
++++ b/crates/reims-vgpu/Cargo.toml
+@@ -48,6 +48,10 @@ metal2vulkan-runtime.workspace = true
+ # On Windows, a file's ID and times, which name the library's build (`graphics/answers/windows.rs`),
+ # and the lines a fault writes (`faults.rs`): its exception handler, the loader's and the unwind's
+ # queries, the thread's name and stderr.
++# CoreFerry: the surface reads' socket passes dma-bufs (`graphics::surface_read`).
++[target.'cfg(unix)'.dependencies]
++libc.workspace = true
++
+ [target.'cfg(windows)'.dependencies]
+ windows-sys = { workspace = true, features = [
+     "Win32_Foundation",
 diff --git a/crates/reims-vgpu/src/graphics.rs b/crates/reims-vgpu/src/graphics.rs
 index 50579543f..48eb71f6b 100644
 --- a/crates/reims-vgpu/src/graphics.rs
@@ -166,10 +181,28 @@ index 89693c8df..de7d6cef0 100644
                          Ok(Ok(()))
                      }
 diff --git a/crates/reims-vgpu/src/graphics/read.rs b/crates/reims-vgpu/src/graphics/read.rs
-index c24db9fda..bda4d3d1c 100644
+index c24db9fda..f721ef538 100644
 --- a/crates/reims-vgpu/src/graphics/read.rs
 +++ b/crates/reims-vgpu/src/graphics/read.rs
-@@ -139,7 +139,7 @@ impl<P: ApiPlatform> DisplayRead<P> {
+@@ -37,6 +37,7 @@ use reims_vgpu_graphics::region::Region;
+ use reims_vgpu_vulkan::core::platform::command::CommandBuffer as _;
+ use reims_vgpu_vulkan::core::platform::descriptor::TextureDescriptor as _;
+ use reims_vgpu_vulkan::core::platform::device::GpuDevice as _;
++use reims_vgpu_vulkan::core::platform::resource::ExportedMemory;
+ use reims_vgpu_vulkan::core::platform::types::CommandBufferStatus;
+ use reims_vgpu_vulkan::core::platform::{Encoded, Platform};
+ use reims_vgpu_vulkan::core::raise::OnFault;
+@@ -60,6 +61,9 @@ const BGRA8_UNORM: u64 = 80;
+ const READ_USAGE: u64 = 0x1 | 0x4;
+ /// `MTLResourceStorageModeShared`, a frame target's.
+ const READ_RESOURCE_OPTIONS: u64 = 0;
++/// `MTLResourceStorageModePrivate`: the platform exports Private memory alone (CoreFerry's
++/// dma-buf targets).
++const PRIVATE: u64 = 0x20;
+ /// A pixel the display shows where it shows nothing: opaque black, B, G, R, A.
+ const BLACK: [u8; 4] = [0, 0, 0, 0xff];
+ 
+@@ -139,7 +143,7 @@ impl<P: ApiPlatform> DisplayRead<P> {
      }
  
      /// [`Self::read`] at the mode's size `(width, height)`.
@@ -178,12 +211,135 @@ index c24db9fda..bda4d3d1c 100644
          let row = usize::try_from(width)
              .ok()
              .and_then(|w| w.checked_mul(4))
+@@ -152,8 +156,30 @@ impl<P: ApiPlatform> DisplayRead<P> {
+         if !(1..=MAX_READ_SIZE).contains(&width) || !(1..=MAX_READ_SIZE).contains(&height) {
+             return Err(Error::Metal);
+         }
+-        let draw = self
+-            .draw
++        let draw = self.draw()?;
++        let mut kept = self.texture.lock();
++        let made_for = (width, height, draw.device.recoveries());
++        if !kept.as_ref().is_some_and(|(at, _)| *at == made_for) {
++            *kept = None;
++            *kept = Some((made_for, self.texture_of(draw, width, height)?));
++        }
++        let Some((_, texture)) = kept.as_ref() else {
++            return Err(Error::Metal);
++        };
++        if !self.draw_into(draw, texture, width, height)? {
++            // No scanout, no surface, or a surface the display's view of was refused: black.
++            for pixel in dst.as_chunks_mut::<4>().0 {
++                pixel.copy_from_slice(&BLACK);
++            }
++            return Ok(());
++        }
++        self.platform.read_pixels(texture, dst, row);
++        Ok(())
++    }
++
++    /// The reads' draw, made at the first use; [`Error::Metal`] where the platform refused it.
++    fn draw(&self) -> Result<&ScanoutDraw<P>, Error> {
++        self.draw
+             .get_or_init(|| {
+                 ScanoutDraw::for_reads(
+                     Arc::clone(&self.platform),
+@@ -163,16 +189,60 @@ impl<P: ApiPlatform> DisplayRead<P> {
+                 )
+             })
+             .as_ref()
++            .ok_or(Error::Metal)
++    }
++
++    /// CoreFerry: what the display shows drawn into `texture` of `width` x `height`, on the reads'
++    /// device, waiting for the draw on the GPU: `Ok(false)` where it shows nothing (no scanout, no
++    /// surface), with nothing drawn. Errors as [`Self::read`]'s.
++    pub(crate) fn draw_to(&self, texture: &P::Texture, width: u32, height: u32) -> Result<bool, Error> {
++        let draw = self.draw()?;
++        let _one = self.texture.lock();
++        self.draw_into(draw, texture, width, height)
++    }
++
++    /// CoreFerry: a BGRA8 texture of `width` x `height` over a buffer of its own whose memory is
++    /// exported as a dma-buf, rows `stride` bytes apart (a multiple of 256), on the reads' device,
++    /// for [`Self::draw_to`]: the buffer (which holds the memory), the texture, the dma-buf, and
++    /// the stride. [`Error::Metal`] where the platform makes none.
++    pub(crate) fn dma_buf_target(
++        &self,
++        width: u32,
++        height: u32,
++    ) -> Result<(P::Buffer, P::Texture, ExportedMemory, u32), Error> {
++        use reims_vgpu_vulkan::core::platform::resource::Buffer as _;
++        let draw = self.draw()?;
++        let stride = (width.checked_mul(4).ok_or(Error::InvalidArgument)?).next_multiple_of(256);
++        let length = u64::from(stride) * u64::from(height);
++        let buffer = no_catch(draw.device.new_dma_buf_buffer_of_length_padding_unobserved(
++            OnFault::Die,
++            length,
++            PRIVATE,
++            Some(0),
++        ))
++        .ok_or(Error::Metal)?;
++        let descriptor = no_catch(self.platform.texture_2d_descriptor(
++            OnFault::Die,
++            BGRA8_UNORM,
++            u64::from(width),
++            u64::from(height),
++            false,
++        ));
++        descriptor.set_usage(READ_USAGE);
++        descriptor.set_resource_options(PRIVATE);
++        let texture = no_catch(buffer.new_texture(OnFault::Die, &descriptor, 0, u64::from(stride)))
+             .ok_or(Error::Metal)?;
+-        let mut kept = self.texture.lock();
+-        let made_for = (width, height, draw.device.recoveries());
+-        if !kept.as_ref().is_some_and(|(at, _)| *at == made_for) {
+-            *kept = None;
+-            *kept = Some((made_for, self.texture_of(draw, width, height)?));
+-        }
+-        let Some((_, texture)) = kept.as_ref() else {
+-            return Err(Error::Metal);
+-        };
++        name_role::<P>(Role::ReadTarget, HostObject::Texture(&texture));
++        let exported = buffer.export_dma_buf().map_err(|why| {
++            log::warn!(target: "coreferry", "a read target's dma-buf export was refused: {why}");
++            Error::Metal
++        })?;
++        Ok((buffer, texture, exported, stride))
++    }
++
++    /// [`Self::read_at`]'s draw into `texture`: whether it drew (`false`: the display shows
++    /// nothing, and nothing was drawn).
++    fn draw_into(&self, draw: &ScanoutDraw<P>, texture: &P::Texture, width: u32, height: u32) -> Result<bool, Error> {
+         let whole = PixelRect {
+             x: 0,
+             y: 0,
+@@ -200,17 +270,12 @@ impl<P: ApiPlatform> DisplayRead<P> {
+             })
+             .ok_or(Error::Metal)?;
+         let Some(status) = drawn else {
+-            // No scanout, no surface, or a surface the display's view of was refused: black.
+-            for pixel in dst.as_chunks_mut::<4>().0 {
+-                pixel.copy_from_slice(&BLACK);
+-            }
+-            return Ok(());
++            return Ok(false);
+         };
+         if status == CommandBufferStatus::ERROR {
+             return Err(Error::Gpu);
+         }
+-        self.platform.read_pixels(texture, dst, row);
+-        Ok(())
++        Ok(true)
+     }
+ 
+     /// A texture of `width` × `height` for the reads, on the draw's device; [`Error::Metal`]
 diff --git a/crates/reims-vgpu/src/graphics/surface_read.rs b/crates/reims-vgpu/src/graphics/surface_read.rs
 new file mode 100644
-index 000000000..54de91240
+index 000000000..09304ebfa
 --- /dev/null
 +++ b/crates/reims-vgpu/src/graphics/surface_read.rs
-@@ -0,0 +1,149 @@
+@@ -0,0 +1,258 @@
 +//! [`SurfaceRead`]: one IOSurface's pixels, read back for the host by its global id (CoreFerry).
 +//!
 +//! **What a read draws.** The latest texture a guest process made over the surface's plane 0
@@ -198,11 +354,19 @@ index 000000000..54de91240
 +//! macOS hands out once the GPU work that drew it has completed, so the host has run it.
 +//!
 +//! **Where it is served.** Where QEMU's environment sets `REIMS_VGPU_SURFACE_SOCKET` to a path,
-+//! the device listens there on a Unix socket ([`serve`]). Each request is the surface's id, a
-+//! little-endian u32; each answer is a status (0 read, 1 no such surface, 2 refused), the width and
-+//! the height, three little-endian u32s, then, for a read, `width * height * 4` bytes of pixels.
++//! the device listens there on a Unix socket ([`serve`]). Each request is two little-endian u32s:
++//! the surface's id and a slot. Each answer starts with five: a status (0 read, 1 no such surface,
++//! 2 refused, 3 the surface shows nothing), the width, the height, the row stride in bytes, and
++//! whether a dma-buf comes with the answer.
++//! - Slot `u32::MAX`: the answer then carries the pixels, `width * height * 4` bytes, rows packed.
++//! - Any other slot names one of the client's dma-buf targets: the read draws into it, on the GPU,
++//!   with no copy to the CPU. Where the slot is new or of another size it is made again, and its
++//!   dma-buf (BGRA8, linear, the answer's stride) comes with the answer as an `SCM_RIGHTS` fd. The
++//!   client must not ask for a slot again while something else (a compositor) still reads it.
 +
++use std::collections::HashMap;
 +use std::io::{Read, Write};
++use std::os::fd::{AsRawFd, OwnedFd, RawFd};
 +use std::os::unix::net::{UnixListener, UnixStream};
 +use std::sync::{Arc, Weak};
 +
@@ -259,6 +423,44 @@ index 000000000..54de91240
 +    /// [`Error::InvalidArgument`] where the decoder holds no texture over the surface (or the
 +    /// device has ended); the draw's errors as [`DisplayRead`]'s.
 +    pub(crate) fn read(&self, id: u32, dst: &mut Vec<u8>) -> Result<(u32, u32), Error> {
++        self.with_surface(id, |read, (width, height)| {
++            dst.resize(width as usize * height as usize * 4, 0);
++            read.read_at((width, height), dst).map(|()| (width, height))
++        })
++    }
++
++    /// Surface `id` drawn into the client's dma-buf slot `slot`, made again where it is not of the
++    /// surface's size: the surface's size, the slot's stride, and the slot's new dma-buf where it
++    /// was made; `None` where the surface shows nothing. Errors as [`Self::read`]'s.
++    #[allow(clippy::type_complexity)]
++    fn read_into(
++        &self,
++        id: u32,
++        slot: &mut Option<Slot<P>>,
++    ) -> Result<Option<((u32, u32), u32, Option<OwnedFd>)>, Error> {
++        self.with_surface(id, |read, (width, height)| {
++            let mut fd = None;
++            if !slot.as_ref().is_some_and(|s| s.size == (width, height)) {
++                *slot = None;
++                let (buffer, texture, exported, stride) = read.dma_buf_target(width, height)?;
++                fd = Some(exported.fd);
++                *slot = Some(Slot { size: (width, height), stride, _buffer: buffer, texture });
++            }
++            let Some(s) = slot.as_ref() else { return Err(Error::Metal) };
++            if !read.draw_to(&s.texture, width, height)? {
++                return Ok(None);
++            }
++            Ok(Some(((width, height), s.stride, fd)))
++        })
++    }
++
++    /// Runs `f` with surface `id` held as the read's presented surface, at its size, one read at a
++    /// time; the surface is let go of after.
++    fn with_surface<R>(
++        &self,
++        id: u32,
++        f: impl FnOnce(&DisplayRead<P>, (u32, u32)) -> Result<R, Error>,
++    ) -> Result<R, Error> {
 +        let _one = self.one_at_a_time.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
 +        let control = self.control.upgrade().ok_or(Error::InvalidArgument)?;
 +        let found = entry::run(|_| control.decoder().surface_for_read(id))
@@ -273,13 +475,22 @@ index 000000000..54de91240
 +            .presented
 +            .hold(found.texture, found.view, found.span, found.queued);
 +        drop(self.presented.swap(id, Some(shown)));
-+        dst.resize(width as usize * height as usize * 4, 0);
-+        let result = entry::run(|_| self.read.read_at((width, height), dst));
++        let result = entry::run(|_| f(&self.read, (width, height)));
 +        // The surface's texture and block are let go of at once: the guest may free it.
 +        drop(self.presented.swap(0, None));
 +        self.presented.let_go_of_retired("a surface read");
-+        result.map(|()| (width, height))
++        result
 +    }
++}
++
++/// One of a client's dma-buf targets ([`SurfaceRead::read_into`]).
++struct Slot<P: ApiPlatform> {
++    size: (u32, u32),
++    stride: u32,
++    /// The buffer whose memory the dma-buf is.
++    _buffer: P::Buffer,
++    /// The texture over it the read draws into.
++    texture: P::Texture,
 +}
 +
 +/// Serves `reader` on the Unix socket at `path` (the module doc), each client on a thread of its
@@ -309,27 +520,81 @@ index 000000000..54de91240
 +    }
 +}
 +
++/// The slot of a request that asks for the pixels in the answer.
++const PIXELS: u32 = u32::MAX;
++
 +/// Answers one client's requests until it closes.
 +fn client<P: ApiPlatform>(reader: &SurfaceRead<P>, mut stream: UnixStream) {
 +    let mut pixels = Vec::new();
-+    let mut id = [0u8; 4];
-+    while stream.read_exact(&mut id).is_ok() {
-+        let id = u32::from_le_bytes(id);
-+        let (status, (width, height)) = match reader.read(id, &mut pixels) {
-+            Ok(size) => (0u32, size),
-+            Err(Error::InvalidArgument) => (1, (0, 0)),
-+            Err(e) => {
++    let mut slots: HashMap<u32, Option<Slot<P>>> = HashMap::new();
++    let mut request = [0u8; 8];
++    while stream.read_exact(&mut request).is_ok() {
++        let id = u32::from_le_bytes(request[0..4].try_into().unwrap());
++        let slot = u32::from_le_bytes(request[4..8].try_into().unwrap());
++        let status = |e: &Error| match e {
++            Error::InvalidArgument => 1u32,
++            e => {
 +                log::debug!(target: "coreferry", "surface {id}: read refused: {e:?}");
-+                (2, (0, 0))
++                2
 +            }
 +        };
-+        let mut head = [0u8; 12];
-+        head[0..4].copy_from_slice(&status.to_le_bytes());
-+        head[4..8].copy_from_slice(&width.to_le_bytes());
-+        head[8..12].copy_from_slice(&height.to_le_bytes());
-+        let body: &[u8] = if status == 0 { &pixels } else { &[] };
-+        if stream.write_all(&head).and_then(|()| stream.write_all(body)).is_err() {
++        let sent = if slot == PIXELS {
++            let (status, (width, height)) = match reader.read(id, &mut pixels) {
++                Ok(size) => (0, size),
++                Err(e) => (status(&e), (0, 0)),
++            };
++            let body: &[u8] = if status == 0 { &pixels } else { &[] };
++            send(&stream, &[status, width, height, width * 4, 0], None)
++                .and_then(|()| stream.write_all(body))
++        } else {
++            let entry = slots.entry(slot).or_default();
++            match reader.read_into(id, entry) {
++                Ok(None) => send(&stream, &[3, 0, 0, 0, 0], None),
++                Ok(Some(((width, height), stride, fd))) => {
++                    let has_fd = u32::from(fd.is_some());
++                    send(&stream, &[0, width, height, stride, has_fd], fd.as_ref().map(|f| f.as_raw_fd()))
++                }
++                Err(e) => send(&stream, &[status(&e), 0, 0, 0, 0], None),
++            }
++        };
++        if sent.is_err() {
 +            return;
 +        }
 +    }
++}
++
++/// Writes an answer's head, five little-endian u32s (status, width, height, stride, whether a
++/// dma-buf comes with it), with `fd` passed alongside where given.
++fn send(stream: &UnixStream, head: &[u32; 5], fd: Option<RawFd>) -> std::io::Result<()> {
++    let mut bytes = [0u8; 20];
++    for (i, v) in head.iter().enumerate() {
++        bytes[i * 4..i * 4 + 4].copy_from_slice(&v.to_le_bytes());
++    }
++    let mut iov = libc::iovec { iov_base: bytes.as_mut_ptr().cast(), iov_len: bytes.len() };
++    // SAFETY: a msghdr of zeros is valid; its fields are set below to live buffers.
++    let mut msg: libc::msghdr = unsafe { std::mem::zeroed() };
++    msg.msg_iov = &mut iov;
++    msg.msg_iovlen = 1;
++    let mut control = [0u64; 4];
++    if let Some(fd) = fd {
++        // SAFETY: `control` holds CMSG_SPACE(4) bytes, aligned; one header and one fd go in it.
++        unsafe {
++            msg.msg_control = control.as_mut_ptr().cast();
++            msg.msg_controllen = libc::CMSG_SPACE(4) as _;
++            let cmsg = libc::CMSG_FIRSTHDR(&msg);
++            (*cmsg).cmsg_level = libc::SOL_SOCKET;
++            (*cmsg).cmsg_type = libc::SCM_RIGHTS;
++            (*cmsg).cmsg_len = libc::CMSG_LEN(4) as _;
++            std::ptr::write_unaligned(libc::CMSG_DATA(cmsg).cast::<RawFd>(), fd);
++        }
++    }
++    // SAFETY: `msg` names live buffers; a blocking send of 20 bytes on a stream socket.
++    let n = unsafe { libc::sendmsg(stream.as_raw_fd(), &msg, libc::MSG_NOSIGNAL) };
++    if n < 0 {
++        return Err(std::io::Error::last_os_error());
++    }
++    if n as usize != bytes.len() {
++        return Err(std::io::Error::other("short send"));
++    }
++    Ok(())
 +}

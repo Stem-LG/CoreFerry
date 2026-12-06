@@ -76,6 +76,15 @@ pub fn blit(dst: &mut [u32], dst_w: usize, dx: usize, dy: usize, fb: &Framebuffe
     }
 }
 
+/// Copies `fb` whole into `dst` at (`dx`, `dy`) as it is: a captured window frame, whose alpha
+/// (premultiplied) already gives the window its shape.
+pub fn copy(dst: &mut [u32], dst_w: usize, dx: usize, dy: usize, fb: &Framebuffer) {
+    let w = fb.width as usize;
+    for (y, row) in fb.pixels.chunks_exact(w).enumerate() {
+        dst[(dy + y) * dst_w + dx..][..w].copy_from_slice(row);
+    }
+}
+
 /// Rounds the corners named by `corners` (top-left, top-right, bottom-right, bottom-left) of the
 /// already-drawn `w` x `h` rect at (`x0`, `y0`) of `px` (row stride `stride`).
 #[allow(clippy::too_many_arguments)]
