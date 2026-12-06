@@ -26,6 +26,7 @@ EOF
     codesign --force --sign - "$APP"
     echo "built $APP"
     sudo -n sh grant.sh "$APP" || echo "could not grant Screen Recording; allow FerryProbe in System Settings"
+    sudo -n sh grant.sh "$APP" kTCCServiceAccessibility || echo "could not grant Accessibility; allow FerryProbe in System Settings"
 fi
 swiftc -O -emit-library agent.swift -o libferry.dylib
 codesign --force --sign - libferry.dylib

@@ -11,6 +11,7 @@
 //!                    [--radius PX] [--popup-radius PX]
 
 mod capture;
+mod desktop;
 mod keymap;
 mod paint;
 mod rfb;
@@ -75,7 +76,8 @@ struct GuestWindow {
 
 enum Msg {
     Frame(Rect),
-    Windows(Vec<GuestWindow>),
+    /// The on-screen windows, and the app's windows that are not on screen (minimized).
+    Windows(Vec<GuestWindow>, Vec<u64>),
     WindowFrame,
 }
 
@@ -131,18 +133,25 @@ pub(crate) fn shell_quote(s: &str) -> String {
 }
 
 /// Streams the guest's window list into the event loop until the ssh session ends.
-fn spawn_watcher(ssh: &str, tx: calloop::channel::Sender<Msg>) -> Result<()> {
+fn spawn_watcher(ssh: &str, app: &str, tx: calloop::channel::Sender<Msg>) -> Result<()> {
     let mut child = Command::new("ssh")
         .args(["-T", ssh, "osascript", "-l", "JavaScript"])
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .spawn()
         .context("starting ssh for the window watcher")?;
-    child.stdin.take().unwrap().write_all(WATCHER_JS.as_bytes())?; // dropped: EOF ends the script
+    let script = format!("const APP = {};\n{WATCHER_JS}", serde_json::Value::String(app.to_string()));
+    child.stdin.take().unwrap().write_all(script.as_bytes())?; // dropped: EOF ends the script
     let stdout = child.stdout.take().unwrap();
     std::thread::Builder::new().name("watcher".into()).spawn(move || {
         for line in BufReader::new(stdout).lines().map_while(Result::ok) {
-            let Ok(serde_json::Value::Array(items)) = serde_json::from_str(&line) else { continue };
+            let Ok(v) = serde_json::from_str::<serde_json::Value>(&line) else { continue };
+            let Some(items) = v.get("wins").and_then(|w| w.as_array()) else { continue };
+            let hidden: Vec<u64> = v
+                .get("hidden")
+                .and_then(|h| h.as_array())
+                .map(|h| h.iter().filter_map(|i| i.as_u64()).collect())
+                .unwrap_or_default();
             let wins = items
                 .iter()
                 .filter_map(|w| {
@@ -156,7 +165,7 @@ fn spawn_watcher(ssh: &str, tx: calloop::channel::Sender<Msg>) -> Result<()> {
                     })
                 })
                 .collect();
-            if tx.send(Msg::Windows(wins)).is_err() {
+            if tx.send(Msg::Windows(wins, hidden)).is_err() {
                 break;
             }
         }
@@ -218,6 +227,8 @@ struct State {
     popups: HashMap<u64, PopupWin>,
     missing_since: Option<Instant>,
     loop_handle: calloop::LoopHandle<'static, State>,
+    /// The main window is minimized in macOS, and so on Linux.
+    minimized: bool,
     /// Our app is the guest's frontmost, so the guest's menu bar shows its menus.
     app_frontmost: bool,
     /// The open menus hang from the guest's menu bar (so from our menu strip).
@@ -291,7 +302,20 @@ impl State {
         }
     }
 
-    fn on_windows(&mut self, qh: &QueueHandle<Self>, wins: Vec<GuestWindow>) {
+    fn on_windows(&mut self, qh: &QueueHandle<Self>, wins: Vec<GuestWindow>, hidden: Vec<u64>) {
+        // The window was minimized in macOS (its minimize button): minimize the Linux window and
+        // keep it; focusing it again activates the app, which brings the window back.
+        if let Some(m) = &mut self.main {
+            if !wins.iter().any(|w| w.id == m.guest.id) && hidden.contains(&m.guest.id) {
+                if !self.minimized {
+                    self.minimized = true;
+                    m.window.set_minimized();
+                    self.popups.clear();
+                }
+                return;
+            }
+        }
+        self.minimized = false;
         // The main window: the one we track if it's still there, else the app's frontmost.
         let tracked_id = self.main.as_ref().map(|m| m.guest.id);
         let next = wins
@@ -345,8 +369,8 @@ impl State {
             None => {
                 let surface = self.compositor.create_surface(qh);
                 let window = self.xdg_shell.create_window(surface, WindowDecorations::RequestClient, qh);
-                window.set_title(format!("{} (CoreFerry)", self.opts.app));
-                window.set_app_id(format!("coreferry.{}", self.opts.app.replace(' ', "-")));
+                window.set_title(self.opts.app.clone());
+                window.set_app_id(desktop::app_id(&self.opts.app));
                 window.commit();
                 eprintln!("ferry: showing {} window {} at {:?}", next.app, next.id, next.rect);
                 self.main = Some(MainWin { window, p: Present::default(), guest: next.clone() });
@@ -784,6 +808,14 @@ fn main() -> Result<()> {
     })?;
     eprintln!("ferry: connected to the VM's display at {}", opts.vnc);
     guest_spawn(&opts.ssh, &format!("open -a {}", shell_quote(&opts.app)));
+    {
+        let (ssh, app) = (opts.ssh.clone(), opts.app.clone());
+        std::thread::spawn(move || {
+            if let Err(e) = desktop::ensure(&ssh, &app) {
+                eprintln!("ferry: no desktop entry for {app}: {e:#}");
+            }
+        });
+    }
     let window_frame = Arc::new(Mutex::new(None));
     if let Some(socket) = &opts.surfaces {
         let frame_tx = tx.clone();
@@ -794,7 +826,7 @@ fn main() -> Result<()> {
             Err(e) => eprintln!("ferry: no per-window frames ({e:#}); drawing from the VM's screen"),
         }
     }
-    spawn_watcher(&opts.ssh, tx)?;
+    spawn_watcher(&opts.ssh, &opts.app, tx)?;
 
     let conn = Connection::connect_to_env().context("connecting to Wayland")?;
     let (globals, queue) = registry_queue_init(&conn)?;
@@ -807,9 +839,9 @@ fn main() -> Result<()> {
                 match m {
                     Msg::Frame(r) => state.on_frame(r),
                     Msg::WindowFrame => state.mark_dirty(Target::Main),
-                    Msg::Windows(w) => {
+                    Msg::Windows(w, hidden) => {
                         let qh = state.qh.clone();
-                        state.on_windows(&qh, w)
+                        state.on_windows(&qh, w, hidden)
                     }
                 }
             }
@@ -839,6 +871,7 @@ fn main() -> Result<()> {
         popups: HashMap::new(),
         missing_since: None,
         loop_handle: event_loop.handle(),
+        minimized: false,
         app_frontmost: false,
         menubar_mode: false,
         menubar: Vec::new(),

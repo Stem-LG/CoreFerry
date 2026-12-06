@@ -26,23 +26,145 @@ index 50579543f..48eb71f6b 100644
              let shown = first_shown.filter(|_| !windows.is_empty());
              #[cfg(not(test))]
 diff --git a/crates/reims-vgpu/src/graphics/decode/mod.rs b/crates/reims-vgpu/src/graphics/decode/mod.rs
-index 89693c8df..ff405f111 100644
+index 89693c8df..de7d6cef0 100644
 --- a/crates/reims-vgpu/src/graphics/decode/mod.rs
 +++ b/crates/reims-vgpu/src/graphics/decode/mod.rs
-@@ -5710,6 +5710,13 @@ impl<P: Platform> GraphicsDecoder<P> {
+@@ -1084,6 +1084,9 @@ pub(crate) struct Shared<P: Platform> {
+     held_releases: Mutex<Vec<HeldRelease>>,
+     /// The IOSurfaces' names.
+     surfaces: Mutex<SurfaceNames>,
++    /// CoreFerry: the latest texture over each IOSurface the host's surface reads asked for
++    /// ([`GraphicsDecoder::surface_for_read`]).
++    kept_surfaces: Mutex<KeptSurfaces<P>>,
+     /// The host's hardware video, which makes the video sessions; unset where it has none.
+     video: OnceLock<Arc<dyn GraphicsVideo<P>>>,
+     /// The ledger of the contexts' blocks of the guest's Shared pool, which `HEAP_OVER_POOL`
+@@ -1471,6 +1474,28 @@ struct SurfaceNames {
+     writers: HashMap<u64, u64>,
+ }
+ 
++/// CoreFerry: what the host's reads of single IOSurfaces keep. A guest process (WindowServer, for
++/// a ScreenCaptureKit frame) often makes a texture over a surface, draws into it and destroys it
++/// before the host is asked for the surface, which then has no name; the pixels stay in the
++/// surface's memory. So once a read asks for a surface, each texture made over its plane 0 is
++/// kept here, its last one read where the surface has no live texture.
++struct KeptSurfaces<P: Platform> {
++    /// The surfaces asked for.
++    wanted: std::collections::HashSet<u32>,
++    /// The latest texture over each, with its display view, block span, whether it is queued,
++    /// and its context.
++    kept: HashMap<u32, KeptSurface<P>>,
++}
++
++/// One kept surface's texture ([`KeptSurfaces`]).
++type KeptSurface<P> = (
++    <P as Platform>::Texture,
++    Arc<crate::graphics::ShownView<P>>,
++    Option<(u64, u64)>,
++    bool,
++    u32,
++);
++
+ /// The views of guest RAM a decoder's shared state makes, as VideoToolbox's paravirtual decoders
+ /// take them ([`GraphicsDecoder::lent_views`]): a surface the guest lent, mapped whole.
+ pub(crate) struct LentViews<P: Platform> {
+@@ -1801,6 +1826,10 @@ impl<P: Platform> GraphicsDecoder<P> {
+             unshared: Mutex::default(),
+             held_releases: Mutex::default(),
+             surfaces: Mutex::default(),
++            kept_surfaces: Mutex::new(KeptSurfaces {
++                wanted: std::collections::HashSet::new(),
++                kept: HashMap::new(),
++            }),
+             video: OnceLock::new(),
+             pool: OnceLock::new(),
+             listener: OnceLock::new(),
+@@ -4352,6 +4381,51 @@ impl<P: Platform> GraphicsDecoder<P> {
+         })
+     }
+ 
++    /// CoreFerry: [`Self::surface_present`] for the host's read of IOSurface `iosurface_id`, which
++    /// no display shows: where no live texture names the surface, the last one kept for it
++    /// ([`KeptSurfaces`]), with no writers. From the first ask, each texture made over the surface
++    /// is kept.
++    pub(crate) fn surface_for_read(&self, iosurface_id: u32) -> Option<SurfacePresent<P>> {
++        self.shared.kept_surfaces.lock().wanted.insert(iosurface_id);
++        if let Some(found) = self.surface_present(iosurface_id) {
++            self.shared.kept_surfaces.lock().kept.insert(
++                iosurface_id,
++                (
++                    found.texture.clone_ref(),
++                    Arc::clone(&found.view),
++                    found.span,
++                    found.queued,
++                    found.owner,
++                ),
++            );
++            return Some(found);
++        }
++        let kept = self.shared.kept_surfaces.lock();
++        let (texture, view, span, queued, owner) = kept.kept.get(&iosurface_id)?;
++        Some(SurfacePresent {
++            texture: texture.clone_ref(),
++            view: Arc::clone(view),
++            span: *span,
++            writers: Vec::new(),
++            owner: *owner,
++            queued: *queued,
++        })
++    }
++
++    /// CoreFerry: keeps the texture just made over IOSurface `iosurface_id` where a host read
++    /// asked for the surface ([`KeptSurfaces`]).
++    fn keep_for_read(&self, iosurface_id: u32) {
++        if !self.shared.kept_surfaces.lock().wanted.contains(&iosurface_id) {
++            return;
++        }
++        if let Some(found) = self.surface_present(iosurface_id) {
++            self.shared.kept_surfaces.lock().kept.insert(
++                iosurface_id,
++                (found.texture, found.view, found.span, found.queued, found.owner),
++            );
++        }
++    }
++
+     /// Forgets texture `obj_id` as a name of the surfaces it lies over.
+     fn forget_surface_texture(&self, obj_id: u64) {
+         let mut names = self.shared.surfaces.lock();
+@@ -5710,15 +5784,25 @@ impl<P: Platform> GraphicsDecoder<P> {
                          entry.shown_view = (m.plane == 0).then(Arc::default);
                          self.store(m.obj_id, entry);
                          if m.plane == 0 {
+-                            let mut names = self.shared.surfaces.lock();
+-                            names
+-                                .by_surface
+-                                .entry(m.iosurface_id)
+-                                .or_default()
+-                                .push(m.obj_id);
+-                            if let Some(at) = writers {
+-                                names.writers.insert(m.obj_id, at);
 +                            // CoreFerry: which IOSurfaces the host can name, for matching them
-+                            // to guest windows (REIMS_VGPU_LOG=warn,coreferry=info).
-+                            log::info!(
++                            // to guest windows (REIMS_VGPU_LOG=warn,coreferry=debug).
++                            log::debug!(
 +                                target: "coreferry",
 +                                "surface {} texture {:#x} {}x{}",
 +                                m.iosurface_id, m.obj_id, m.desc.width, m.desc.height
 +                            );
-                             let mut names = self.shared.surfaces.lock();
-                             names
-                                 .by_surface
++                            {
++                                let mut names = self.shared.surfaces.lock();
++                                names
++                                    .by_surface
++                                    .entry(m.iosurface_id)
++                                    .or_default()
++                                    .push(m.obj_id);
++                                if let Some(at) = writers {
++                                    names.writers.insert(m.obj_id, at);
++                                }
+                             }
++                            self.keep_for_read(m.iosurface_id);
+                         }
+                         Ok(Ok(()))
+                     }
 diff --git a/crates/reims-vgpu/src/graphics/read.rs b/crates/reims-vgpu/src/graphics/read.rs
 index c24db9fda..bda4d3d1c 100644
 --- a/crates/reims-vgpu/src/graphics/read.rs
@@ -58,10 +180,10 @@ index c24db9fda..bda4d3d1c 100644
              .and_then(|w| w.checked_mul(4))
 diff --git a/crates/reims-vgpu/src/graphics/surface_read.rs b/crates/reims-vgpu/src/graphics/surface_read.rs
 new file mode 100644
-index 000000000..e9c3747b8
+index 000000000..54de91240
 --- /dev/null
 +++ b/crates/reims-vgpu/src/graphics/surface_read.rs
-@@ -0,0 +1,144 @@
+@@ -0,0 +1,149 @@
 +//! [`SurfaceRead`]: one IOSurface's pixels, read back for the host by its global id (CoreFerry).
 +//!
 +//! **What a read draws.** The latest texture a guest process made over the surface's plane 0
@@ -105,6 +227,9 @@ index 000000000..e9c3747b8
 +    presented: Arc<Presented<P>>,
 +    /// The draw into the read's texture.
 +    read: DisplayRead<P>,
++    /// Held through a read: reads share `presented`, so one client's read must not swap the
++    /// surface another's draw is reading.
++    one_at_a_time: std::sync::Mutex<()>,
 +}
 +
 +impl<P: ApiPlatform> SurfaceRead<P> {
@@ -126,6 +251,7 @@ index 000000000..e9c3747b8
 +            control: Arc::downgrade(control),
 +            presented,
 +            read,
++            one_at_a_time: std::sync::Mutex::new(()),
 +        }
 +    }
 +
@@ -133,8 +259,9 @@ index 000000000..e9c3747b8
 +    /// [`Error::InvalidArgument`] where the decoder holds no texture over the surface (or the
 +    /// device has ended); the draw's errors as [`DisplayRead`]'s.
 +    pub(crate) fn read(&self, id: u32, dst: &mut Vec<u8>) -> Result<(u32, u32), Error> {
++        let _one = self.one_at_a_time.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
 +        let control = self.control.upgrade().ok_or(Error::InvalidArgument)?;
-+        let found = entry::run(|_| control.decoder().surface_present(id))
++        let found = entry::run(|_| control.decoder().surface_for_read(id))
 +            .ok_or(Error::InvalidArgument)?;
 +        drop(control);
 +        let width = u32::try_from(found.texture.width()).map_err(|_| Error::Metal)?;
