@@ -36,7 +36,10 @@ cargo build --release
 systemd-run --user --collect -E WAYLAND_DISPLAY=$WAYLAND_DISPLAY target/release/ferry-proto "Calculator"
 ```
 
-Options: `--ssh HOST`, `--vnc ADDR`, `--no-ctrl-cmd`, `--no-menubar`, `--radius PX`, `--popup-radius PX`.
+Options: `--ssh HOST`, `--vnc ADDR`, `--no-ctrl-cmd`, `--no-menubar`, `--radius PX`, `--popup-radius PX`,
+`--surfaces SOCKET`, `--no-capture`. The first run of an app writes its desktop entry
+(`~/.local/share/applications/coreferry.<App>.desktop`) with the app's icon from the guest, so GNOME
+names it and it launches from the app grid.
 Set `FERRY_STATS=1` to log the update rate.
 
 ## System Integrity Protection is off in the VM
@@ -59,21 +62,32 @@ host can run these steps over SSH.
 
 ## Known limits
 
-- Windows are cropped from the composited screen, so overlapping guest windows show through. Updates are
-  bounded by a full-display GPU readback (about 45-55/s at 2560x1384).
+- The main window's frames come from the guest agent (below); its menus, pop-overs and the menu-bar
+  strip are still cropped from the VNC screen, so other guest windows over a menu show through.
+- The agent captures the window from its display, so it keeps the guest window whole on the
+  display, moving it back (Accessibility) when it goes past an edge. A window larger than the guest
+  display is cut.
+- The app's own windows that overlap its main window (a second document window) show in its frames.
 - The display is drawn at 1x. Corners use a fixed radius rather than the window's real shape.
 - `upstream/` (reims-vgpu checkout, git-ignored) is reference material and the source build.
 
-## Next: per-window frames
+## Per-window frames
 
-The plan is a guest helper using ScreenCaptureKit (`desktopIndependentWindow`), which captures each window
-whole, without occlusion and at its own rate. It sends the frames' IOSurface IDs to the host. A new
-reims-vgpu API would export those surfaces as dma-bufs for zero-copy display on Wayland.
+- **Guest:** `guest/agent` (`FerryProbe.app`, a fixed signed loader holding the Screen Recording and
+  Accessibility permissions, runs `libferry.dylib` from `agent.swift`). It captures the app's main
+  window with ScreenCaptureKit and prints each finished frame's IOSurface id. The filter is the
+  window's display with every other app left out, cropped to the window. A filter that names the
+  window or its app makes macOS replace its traffic lights with a "being shared" capsule. The agent
+  holds its last three frames so a surface is not drawn into again while the host reads it.
+- **Host:** `patches/reims-vgpu-surface-reads.patch` makes reims-vgpu serve reads of single IOSurfaces
+  by id on a Unix socket (`REIMS_VGPU_SURFACE_SOCKET` in QEMU's environment, set with
+  `reims-ctl set mac --env REIMS_VGPU_SURFACE_SOCKET=$XDG_RUNTIME_DIR/coreferry-surfaces.sock`). A read
+  draws the surface's latest texture into a BGRA8 texture of its size and returns the pixels, in
+  1-8 ms. reims-vgpu keeps its own reference to textures over the surfaces asked for, because
+  WindowServer often destroys its texture before the host asks.
+- **ferry-proto:** `src/capture.rs` starts the agent over SSH and draws the main window from those
+  frames, skipping to the newest. Measured: 90-100 frames/s for a 230x408 window, against 35-56 for
+  the VNC path. Frames only come when the window changes.
 
-Checked so far with `guest/agent` (`FerryProbe.app`, a fixed signed loader, runs `libferry.dylib`,
-whose code is in `probe.swift`):
-- ScreenCaptureKit captures a single window in the VM: Calculator's 230x408 window at about 57 frames/s.
-- The frames alternate between two IOSurfaces whose IDs stay the same for the whole stream.
-- reims-vgpu on the host sees those same IDs. With a log line added where it makes a texture from an
-  IOSurface, it shows a new 230x408 texture for surface 19 or 31 on every frame, so the host can find
-  each frame's pixels on its own GPU by IOSurface ID.
+Next: hand the frames to Wayland as dma-bufs (zero copy), and give menus and pop-overs their own
+captures.
