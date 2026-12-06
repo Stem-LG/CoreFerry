@@ -37,6 +37,8 @@ pub enum Frame {
     /// the slot's dma-buf where the slot was made (again) for this frame; the slot is busy until
     /// [`Capture::release`].
     DmaBuf { window: u64, slot: u32, size: (u32, u32), stride: u32, fd: Option<OwnedFd> },
+    /// Another line of the agent's (`menubar …`, `menu …`): the app's menus (`menu`).
+    Agent(String),
 }
 
 /// How many dma-buf slots a window may have: one shown, one the compositor may still read, one
@@ -75,7 +77,8 @@ impl Capture {
         self.command(&format!("close {window}"));
     }
 
-    fn command(&self, line: &str) {
+    /// Sends the agent a command line (`menu 2`, `press 2.3`).
+    pub fn command(&self, line: &str) {
         let mut w = self.commands.lock().unwrap();
         if let Err(e) = writeln!(w, "{line}").and_then(|_| w.flush()) {
             eprintln!("ferry: capture agent: {e}");
@@ -104,8 +107,9 @@ pub fn start(
     socket: &str,
     dma_buf: bool,
     out: Arc<Mutex<WindowFrames>>,
-    on_frame: impl Fn(Frame) + Send + 'static,
+    on_frame: impl Fn(Frame) + Send + Sync + 'static,
 ) -> Result<Capture> {
+    let on_frame = Arc::new(on_frame);
     let conn = UnixStream::connect(socket).with_context(|| format!("connecting to {socket}"))?;
 
     // The agent runs as FerryProbe.app (which holds the Screen Recording and Accessibility
@@ -133,10 +137,12 @@ pub fn start(
     let capture = Capture { shared: Arc::new((Mutex::new(Shared::default()), Condvar::new())), commands };
 
     let lines = capture.clone();
+    let on_line = on_frame.clone();
     std::thread::Builder::new().name("agent".into()).spawn(move || {
         for line in BufReader::new(stdout).lines().map_while(Result::ok) {
             let mut f = line.split_whitespace();
             if f.next() != Some("frame") {
+                on_line(Frame::Agent(line));
                 continue;
             }
             let (Some(Ok(window)), Some(Ok(surface))) = (f.next().map(str::parse), f.next().map(str::parse)) else {

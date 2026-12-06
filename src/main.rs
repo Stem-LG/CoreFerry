@@ -14,6 +14,7 @@
 mod capture;
 mod desktop;
 mod keymap;
+mod menu;
 mod paint;
 mod rfb;
 
@@ -21,7 +22,7 @@ use anyhow::{Context as _, Result};
 use paint::CornerMask;
 use rfb::{Framebuffer, Rect};
 use smithay_client_toolkit::{
-    compositor::{CompositorHandler, CompositorState, FrameCallbackData},
+    compositor::{CompositorHandler, CompositorState, FrameCallbackData, Surface},
     delegate_registry,
     dmabuf::{DmabufFeedback, DmabufHandler, DmabufState},
     subcompositor::SubcompositorState,
@@ -238,7 +239,32 @@ struct PopupWin {
     guest: GuestWindow,
     /// The guest id of the toplevel it hangs from.
     parent: u64,
+    /// It grabbed the pointer and keyboard, as a menu does: a click outside closes it.
+    grabbed: bool,
 }
+
+/// One open menu of the native menu bar (`menu`): level 0 hangs from a toplevel's strip, each
+/// next one from an item of the one before.
+struct OpenMenu {
+    /// The menu bar index, then each item's index (alternates counted), as the agent's paths are.
+    path: Vec<usize>,
+    /// The toplevel whose strip it hangs from.
+    top: u64,
+    popup: Popup,
+    items: Vec<menu::Item>,
+    layout: menu::MenuLayout,
+    /// The lit item, by its place in `items`.
+    hover: Option<usize>,
+    configured: bool,
+    buffer: Option<Buffer>,
+}
+
+fn path_str(path: &[usize]) -> String {
+    path.iter().map(|i| i.to_string()).collect::<Vec<_>>().join(".")
+}
+
+/// The guest's window layer of menus (kCGPopUpMenuWindowLevel): context menus among them.
+const MENU_LAYER: i64 = 101;
 
 /// A surface we draw: a toplevel or a popup, by its guest window's id.
 #[derive(Clone, Copy, PartialEq)]
@@ -280,6 +306,23 @@ struct State {
     popups: HashMap<u64, PopupWin>,
     /// The toplevel that last had the keyboard: the open menus of the menu bar hang from it.
     focused_top: Option<u64>,
+
+    /// The native menu bar, once the agent has told its titles; else the strip is the guest's
+    /// menu bar, cropped from the VNC screen.
+    menu_style: menu::Style,
+    menu_titles: Vec<String>,
+    strip: Option<menu::Strip>,
+    /// Each menu's items as last read, by path, so a menu opens at once.
+    menu_cache: HashMap<String, Vec<menu::Item>>,
+    open_menus: Vec<OpenMenu>,
+    /// A menu asked for and not yet read: its toplevel, path and level.
+    pending_menu: Option<(u64, Vec<usize>, usize)>,
+    /// The strip title under the pointer: its toplevel and menu bar index.
+    strip_hover: Option<(u64, usize)>,
+    /// The last button press's serial and time: menus grab with it.
+    last_press: Option<(u32, Instant)>,
+    /// Captured menus whose grab the compositor refused: shown without one.
+    no_grab: HashSet<u64>,
     missing_since: Option<Instant>,
     loop_handle: calloop::LoopHandle<'static, State>,
     /// Our app is the guest's frontmost, so the guest's menu bar shows its menus.
@@ -545,9 +588,19 @@ impl State {
         pos.set_anchor(Anchor::TopLeft);
         pos.set_gravity(Gravity::BottomRight);
         pos.set_offset(px - ax, py - ay);
-        pos.set_constraint_adjustment(ConstraintAdjustment::None);
-        let popup = Popup::new(main.window.xdg_surface(), &pos, qh, &self.compositor, &self.xdg_shell).ok()?;
-        Some(PopupWin { popup, p: Present { born: Some(Instant::now()), ..Present::default() }, guest, parent })
+        // Kept on the Linux screen: where it lands does not change where its clicks go in the
+        // guest (they map from the popup's own corner).
+        pos.set_constraint_adjustment(
+            ConstraintAdjustment::SlideX | ConstraintAdjustment::SlideY | ConstraintAdjustment::FlipX | ConstraintAdjustment::FlipY,
+        );
+        // A menu (a context menu, a pop-up button's) that opened at a click grabs as a Linux menu
+        // does: a click anywhere outside it closes it.
+        let grab = guest.layer == MENU_LAYER
+            && !self.no_grab.contains(&guest.id)
+            && self.last_press.is_some_and(|(_, at)| at.elapsed() < Duration::from_millis(1500));
+        let _ = qh;
+        let (popup, grabbed) = self.new_popup(main.window.xdg_surface(), &pos, grab)?;
+        Some(PopupWin { popup, p: Present { born: Some(Instant::now()), ..Present::default() }, guest, parent, grabbed })
     }
 
     fn mark_dirty(&mut self, t: Target) {
@@ -581,6 +634,7 @@ impl State {
     /// A new captured frame of a guest window: shown at once where it is a dma-buf, else redrawn.
     fn on_captured(&mut self, frame: capture::Frame) {
         let id = match frame {
+            capture::Frame::Agent(line) => return self.on_agent_line(&line),
             capture::Frame::Pixels { window } => window,
             capture::Frame::DmaBuf { window, slot, size, stride, fd } => {
                 if !self.show_dma(window, slot, size, stride, fd) {
@@ -665,7 +719,7 @@ impl State {
 
     fn on_frame(&mut self, damage: Rect) {
         let strip = self.strip_h();
-        let menubar_live = strip > 0 && self.app_frontmost && damage.y < strip;
+        let menubar_live = strip > 0 && self.app_frontmost && damage.y < strip && self.strip.is_none();
         let hit: Vec<u64> = self
             .tops
             .values()
@@ -691,7 +745,7 @@ impl State {
         let fb = fb.lock().unwrap();
 
         // Refresh the menu strip from the guest's menu bar while our app owns it.
-        if matches!(t, Target::Top(_)) && self.opts.menubar && self.app_frontmost && fb.width > 0 {
+        if matches!(t, Target::Top(_)) && self.opts.menubar && self.app_frontmost && fb.width > 0 && self.strip.is_none() {
             let w = fb.width as usize;
             self.menubar.clear();
             self.menubar.extend_from_slice(&fb.pixels[..w * MENUBAR_H as usize]);
@@ -816,7 +870,14 @@ impl State {
         match &t {
             Target::Top(_) => {
                 let g = guest_rect;
-                if strip > 0 && !self.menubar.is_empty() {
+                if let (true, Some(st), Target::Top(id)) = (strip > 0, &self.strip, &t) {
+                    let open = self.open_menus.first().filter(|m| m.top == *id).map(|m| m.path[0]);
+                    let hover = self.strip_hover.filter(|(t, _)| t == id).map(|(_, i)| i);
+                    let sw = w as usize;
+                    let pixels = st.draw(&self.menu_style, sw as i32, strip as i32, open, hover);
+                    px[..sw * strip].copy_from_slice(&pixels);
+                    paint::round(px, sw, 0, 0, sw, strip, &self.strip_mask, [true, true, false, false]);
+                } else if strip > 0 && !self.menubar.is_empty() {
                     let sw = (w as usize).min(self.menubar_w);
                     for y in 0..strip {
                         for x in 0..sw {
@@ -844,10 +905,353 @@ impl State {
         present.dirty = false;
     }
 
+    // MARK: native menu bar
+
+    /// A line of the agent's other than a frame: the menu bar's titles, or a menu's items.
+    fn on_agent_line(&mut self, line: &str) {
+        let (kind, rest) = line.split_once(' ').unwrap_or((line, ""));
+        match kind {
+            "menubar" if self.opts.menubar => {
+                let titles: Vec<String> = serde_json::from_str(rest).unwrap_or_default();
+                if titles.len() < 2 || titles == self.menu_titles {
+                    return;
+                }
+                self.close_menus(0);
+                self.menu_cache.clear();
+                let strip = menu::Strip::new(&self.menu_style, &titles);
+                self.menu_w = strip.width as usize;
+                self.strip = Some(strip);
+                // Read every menu now, so each opens at once.
+                if let Some(c) = &self.capture {
+                    for i in 1..titles.len() {
+                        c.command(&format!("menu {i}"));
+                    }
+                }
+                self.menu_titles = titles;
+                let tops: Vec<u64> = self.tops.keys().copied().collect();
+                for id in tops {
+                    self.mark_dirty(Target::Top(id));
+                }
+            }
+            "menu" => {
+                let (path, json) = rest.split_once(' ').unwrap_or((rest, "[]"));
+                let items = menu::parse_items(json, self.opts.ctrl_is_cmd);
+                self.menu_cache.insert(path.to_string(), items.clone());
+                if let Some((top, p, level)) = self.pending_menu.clone() {
+                    if path_str(&p) == path && level == self.open_menus.len() {
+                        self.pending_menu = None;
+                        self.open_menu(top, p, level, false);
+                        return;
+                    }
+                }
+                // An open menu read again as it opened: show what it holds now.
+                if let Some(level) = self.open_menus.iter().position(|m| path_str(&m.path) == path) {
+                    if self.open_menus[level].items != items {
+                        let (top, p) = (self.open_menus[level].top, self.open_menus[level].path.clone());
+                        let same_size = {
+                            let l = menu::MenuLayout::new(&self.menu_style, &items);
+                            (l.w, l.h) == (self.open_menus[level].layout.w, self.open_menus[level].layout.h)
+                        };
+                        if same_size {
+                            let m = &mut self.open_menus[level];
+                            m.layout = menu::MenuLayout::new(&self.menu_style, &items);
+                            m.items = items;
+                            self.open_menus.truncate(level + 1);
+                            self.draw_menu(level);
+                        } else {
+                            self.open_menu(top, p, level, false);
+                        }
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+
+    /// A popup of `parent` placed by `pos`, grabbing with the last press where `grab`.
+    fn new_popup(&self, parent: &smithay_client_toolkit::reexports::protocols::xdg::shell::client::xdg_surface::XdgSurface,
+                 pos: &XdgPositioner, grab: bool) -> Option<(Popup, bool)> {
+        let surface = Surface::new(&self.compositor, &self.qh).ok()?;
+        let popup = Popup::from_surface(Some(parent), pos, &self.qh, surface, &self.xdg_shell).ok()?;
+        let mut grabbed = false;
+        if let (true, Some(seat), Some((serial, _))) = (grab, &self.seat, self.last_press) {
+            popup.xdg_popup().grab(seat, serial);
+            grabbed = true;
+        }
+        popup.wl_surface().commit();
+        Some((popup, grabbed))
+    }
+
+    /// Opens the menu at `path` as level `level` (closing those at and past it), hanging from
+    /// toplevel `top`'s strip or from the item of the level before. It shows the items last read
+    /// at once and reads them again (`refresh`); a menu never read opens once it is.
+    fn open_menu(&mut self, top: u64, path: Vec<usize>, level: usize, refresh: bool) {
+        self.close_menus(level);
+        let key = path_str(&path);
+        if refresh {
+            if let Some(c) = &self.capture {
+                c.command(&format!("menu {key}"));
+            }
+        }
+        let Some(items) = self.menu_cache.get(&key).cloned() else {
+            self.pending_menu = Some((top, path, level));
+            return;
+        };
+        if items.is_empty() {
+            return;
+        }
+        let layout = menu::MenuLayout::new(&self.menu_style, &items);
+        let Ok(pos) = XdgPositioner::new(&self.xdg_shell) else { return };
+        pos.set_size(layout.w, layout.h);
+        let parent = if level == 0 {
+            let Some((x0, x1)) = self.strip.as_ref().and_then(|s| s.span(path[0])) else { return };
+            let Some(t) = self.tops.get(&top) else { return };
+            pos.set_anchor_rect(x0, 0, x1 - x0, self.strip_h());
+            pos.set_anchor(Anchor::BottomLeft);
+            pos.set_gravity(Gravity::BottomRight);
+            pos.set_offset(0, 2);
+            pos.set_constraint_adjustment(ConstraintAdjustment::SlideX | ConstraintAdjustment::FlipY | ConstraintAdjustment::ResizeY);
+            t.window.xdg_surface().clone()
+        } else {
+            let Some(prev) = self.open_menus.get(level - 1) else { return };
+            let n = prev.hover.unwrap_or(0);
+            let (y0, y1) = prev.layout.row(n).unwrap_or((0, 1));
+            pos.set_anchor_rect(0, y0, prev.layout.w, y1 - y0);
+            pos.set_anchor(Anchor::TopRight);
+            pos.set_gravity(Gravity::BottomRight);
+            pos.set_offset(-4, -6);
+            pos.set_constraint_adjustment(ConstraintAdjustment::FlipX | ConstraintAdjustment::SlideY | ConstraintAdjustment::ResizeY);
+            prev.popup.xdg_surface().clone()
+        };
+        let Some((popup, _)) = self.new_popup(&parent, &pos, true) else { return };
+        self.open_menus.push(OpenMenu { path, top, popup, items, layout, hover: None, configured: false, buffer: None });
+        if level == 0 {
+            self.mark_dirty(Target::Top(top));
+        }
+    }
+
+    /// Closes the open menus at level `level` and past it.
+    fn close_menus(&mut self, level: usize) {
+        if self.pending_menu.as_ref().is_some_and(|(_, _, l)| *l >= level) {
+            self.pending_menu = None;
+        }
+        if self.open_menus.len() <= level {
+            return;
+        }
+        let top = self.open_menus[0].top;
+        self.open_menus.truncate(level);
+        if level == 0 {
+            self.mark_dirty(Target::Top(top));
+        }
+    }
+
+    fn draw_menu(&mut self, level: usize) {
+        let Some(m) = self.open_menus.get_mut(level) else { return };
+        if !m.configured {
+            return;
+        }
+        let pixels = m.layout.draw(&self.menu_style, &m.items, m.hover);
+        let (w, h) = (m.layout.w, m.layout.h);
+        let Ok((buffer, canvas)) = self.pool.create_buffer(w, h, w * 4, wl_shm::Format::Argb8888) else { return };
+        for (dst, p) in canvas.chunks_exact_mut(4).zip(&pixels) {
+            dst.copy_from_slice(&p.to_ne_bytes());
+        }
+        let surface = m.popup.wl_surface();
+        if buffer.attach_to(surface).is_ok() {
+            surface.damage_buffer(0, 0, w, h);
+            surface.commit();
+        }
+        m.buffer = Some(buffer);
+    }
+
+    /// Presses the item `n` of open menu `level`: its submenu opens, else the agent presses it.
+    fn pick(&mut self, level: usize, n: usize) {
+        let Some(m) = self.open_menus.get(level) else { return };
+        let item = &m.items[n];
+        if !item.enabled || item.separator {
+            return;
+        }
+        let mut path = m.path.clone();
+        path.push(item.index);
+        if item.submenu {
+            let top = m.top;
+            self.open_menu(top, path, level + 1, true);
+            return;
+        }
+        if let Some(c) = &self.capture {
+            c.command(&format!("press {}", path_str(&path)));
+        }
+        self.close_menus(0);
+    }
+
+    /// Lights item `n` of open menu `level`, opening its submenu where it has one.
+    fn hover_menu(&mut self, level: usize, n: Option<usize>) {
+        let Some(m) = self.open_menus.get_mut(level) else { return };
+        if m.hover == n {
+            return;
+        }
+        m.hover = n;
+        let sub = n.map(|n| &m.items[n]).filter(|i| i.submenu && i.enabled).map(|i| {
+            let mut p = m.path.clone();
+            p.push(i.index);
+            p
+        });
+        let top = m.top;
+        self.draw_menu(level);
+        match sub {
+            Some(p) if self.open_menus.get(level + 1).is_none_or(|c| c.path != p) => self.open_menu(top, p, level + 1, true),
+            Some(_) => {}
+            None => self.close_menus(level + 1),
+        }
+    }
+
+    fn menu_pointer(&mut self, level: usize, ev: &PointerEvent) {
+        let (x, y) = (ev.position.0 as i32, ev.position.1 as i32);
+        let Some(m) = self.open_menus.get(level) else { return };
+        let inside = x >= 0 && x < m.layout.w;
+        let n = if inside { m.layout.at(&m.items, y) } else { None };
+        match ev.kind {
+            PointerEventKind::Enter { .. } | PointerEventKind::Motion { .. } => {
+                if let Some(p) = &self.pointer {
+                    let _ = p.set_cursor(&self.conn, CursorIcon::Default);
+                }
+                self.hover_menu(level, n)
+            }
+            PointerEventKind::Leave { .. } => {
+                // Keep the item whose submenu is open lit; else nothing is.
+                if self.open_menus.len() == level + 1 {
+                    self.hover_menu(level, None);
+                }
+            }
+            PointerEventKind::Release { button: BTN_LEFT | BTN_RIGHT, .. } => {
+                if let Some(n) = n {
+                    self.pick(level, n);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    /// The pointer over toplevel `top`'s native strip.
+    fn strip_pointer(&mut self, top: u64, x: f64, ev: &PointerEvent) {
+        let at = self.strip.as_ref().and_then(|s| s.at(x as i32));
+        let open = self.open_menus.first().map(|m| (m.top, m.path[0]));
+        match ev.kind {
+            PointerEventKind::Enter { .. } | PointerEventKind::Motion { .. } => {
+                if let Some(p) = &self.pointer {
+                    let _ = p.set_cursor(&self.conn, CursorIcon::Default);
+                }
+                let hover = at.map(|i| (top, i));
+                if hover != self.strip_hover {
+                    self.strip_hover = hover;
+                    self.mark_dirty(Target::Top(top));
+                }
+                // A menu is open: moving along the strip opens the one under the pointer.
+                if let (Some((t, i)), Some(a)) = (open, at) {
+                    if t == top && i != a {
+                        self.open_menu(top, vec![a], 0, true);
+                    }
+                }
+            }
+            PointerEventKind::Leave { .. } => {
+                if self.strip_hover.take().is_some() {
+                    self.mark_dirty(Target::Top(top));
+                }
+            }
+            PointerEventKind::Press { button: BTN_LEFT, .. } => match at {
+                Some(a) if open == Some((top, a)) => self.close_menus(0),
+                Some(a) => self.open_menu(top, vec![a], 0, true),
+                None => self.close_menus(0),
+            },
+            _ => {}
+        }
+    }
+
+    /// A key while native menus are open: they take it (arrows, Enter, Escape) rather than the
+    /// guest.
+    fn menu_key(&mut self, key: u32) {
+        let Some(level) = self.open_menus.len().checked_sub(1) else { return };
+        let m = &self.open_menus[level];
+        let pickable: Vec<usize> = (0..m.items.len()).filter(|&n| !m.items[n].separator && m.items[n].enabled).collect();
+        let pos = m.hover.and_then(|h| pickable.iter().position(|&n| n == h));
+        const ESC: u32 = 1;
+        const ENTER: u32 = 28;
+        const KP_ENTER: u32 = 96;
+        const UP: u32 = 103;
+        const LEFT: u32 = 105;
+        const RIGHT: u32 = 106;
+        const DOWN: u32 = 108;
+        match key {
+            ESC => self.close_menus(level),
+            UP | DOWN if !pickable.is_empty() => {
+                let next = match (key, pos) {
+                    (DOWN, Some(p)) => (p + 1) % pickable.len(),
+                    (UP, Some(p)) => (p + pickable.len() - 1) % pickable.len(),
+                    (DOWN, None) => 0,
+                    _ => pickable.len() - 1,
+                };
+                let n = pickable[next];
+                let m = &mut self.open_menus[level];
+                m.hover = Some(n);
+                self.close_menus(level + 1);
+                self.draw_menu(level);
+            }
+            ENTER | KP_ENTER => {
+                if let Some(n) = m.hover {
+                    self.pick(level, n);
+                }
+            }
+            RIGHT => match m.hover.map(|n| m.items[n].submenu) {
+                Some(true) => {
+                    let n = m.hover.unwrap();
+                    self.pick(level, n);
+                    if let Some(c) = self.open_menus.get_mut(level + 1) {
+                        c.hover = c.items.iter().position(|i| !i.separator && i.enabled);
+                    }
+                    self.draw_menu(level + 1);
+                }
+                _ => self.step_strip(1),
+            },
+            LEFT if level > 0 => self.close_menus(level),
+            LEFT => self.step_strip(-1),
+            _ => {}
+        }
+    }
+
+    /// Opens the strip's menu `dir` places from the open one.
+    fn step_strip(&mut self, dir: i32) {
+        let (Some(first), Some(strip)) = (self.open_menus.first(), &self.strip) else { return };
+        let (top, cur) = (first.top, first.path[0]);
+        let ids: Vec<usize> = strip.items.iter().map(|(i, ..)| *i).collect();
+        let Some(p) = ids.iter().position(|&i| i == cur) else { return };
+        let next = ids[(p as i32 + dir).rem_euclid(ids.len() as i32) as usize];
+        self.open_menu(top, vec![next], 0, true);
+    }
+
     fn on_pointer(&mut self, events: &[PointerEvent]) {
         for ev in events {
+            if let PointerEventKind::Press { serial, .. } = ev.kind {
+                self.last_press = Some((serial, Instant::now()));
+            }
+            if let Some(level) = self.open_menus.iter().position(|m| m.popup.wl_surface() == &ev.surface) {
+                self.menu_pointer(level, ev);
+                continue;
+            }
             let Some(target) = self.target_of(&ev.surface) else { continue };
             let (x, y) = ev.position;
+            // The native strip is ours: the guest never sees the pointer there.
+            if let Target::Top(id) = target {
+                let on_strip = self.tops.get(&id).is_some_and(|m| m.window.wl_surface() == &ev.surface)
+                    && y < self.strip_h() as f64;
+                if self.strip.is_some() && on_strip {
+                    self.strip_pointer(id, x, ev);
+                    continue;
+                }
+                if self.strip_hover.is_some_and(|(t, _)| t == id) {
+                    self.strip_hover = None;
+                    self.mark_dirty(Target::Top(id));
+                }
+            }
             // The main window's content subsurface sits below the menu strip.
             let y = if self.tops.values().any(|m| m.content.1 == ev.surface) { y + self.strip_h() as f64 } else { y };
             match ev.kind {
@@ -972,12 +1376,38 @@ impl WindowHandler for State {
 
 impl PopupHandler for State {
     fn configure(&mut self, _: &Connection, _: &QueueHandle<Self>, popup: &Popup, _: PopupConfigure) {
+        if let Some(level) = self.open_menus.iter().position(|m| &m.popup == popup) {
+            self.open_menus[level].configured = true;
+            self.draw_menu(level);
+            return;
+        }
         let Some(id) = self.popups.iter().find(|(_, p)| &p.popup == popup).map(|(id, _)| *id) else { return };
         self.popups.get_mut(&id).unwrap().p.configured = true;
         self.mark_dirty(Target::Popup(id));
     }
-    fn done(&mut self, _: &Connection, _: &QueueHandle<Self>, popup: &Popup) {
-        self.popups.retain(|_, p| &p.popup != popup);
+    fn done(&mut self, _: &Connection, qh: &QueueHandle<Self>, popup: &Popup) {
+        // A native menu: a click outside closed it (and those it opened).
+        if let Some(level) = self.open_menus.iter().position(|m| &m.popup == popup) {
+            self.close_menus(level);
+            return;
+        }
+        let Some(id) = self.popups.iter().find(|(_, p)| &p.popup == popup).map(|(id, _)| *id) else { return };
+        let p = self.popups.remove(&id).unwrap();
+        if !p.grabbed {
+            return;
+        }
+        if p.p.born.is_some_and(|b| b.elapsed() < Duration::from_millis(250)) {
+            // The compositor refused the grab at once (no recent press of ours): show it
+            // without one.
+            self.no_grab.insert(id);
+            if let Some(again) = self.make_popup(qh, p.guest, p.parent) {
+                self.popups.insert(id, again);
+            }
+        } else {
+            // A click outside it: close the guest's menu, as a click elsewhere in macOS would.
+            self.input.key(0x01, true);
+            self.input.key(0x01, false);
+        }
     }
 }
 
@@ -1023,7 +1453,11 @@ impl smithay_client_toolkit::dispatch2::Dispatch2<wl_keyboard::WlKeyboard, State
         use smithay_client_toolkit::reexports::client::WEnum;
         match event {
             wl_keyboard::Event::Enter { surface, .. } => {
-                if let Some(Target::Top(id)) = state.target_of(&surface) {
+                if state.open_menus.iter().any(|m| m.popup.wl_surface() == &surface) {
+                    state.focused = true;
+                } else if let Some(Target::Popup(_)) = state.target_of(&surface) {
+                    state.focused = true;
+                } else if let Some(Target::Top(id)) = state.target_of(&surface) {
                     if !state.focused || state.focused_top != Some(id) {
                         state.activate_in_guest(id);
                     }
@@ -1032,14 +1466,29 @@ impl smithay_client_toolkit::dispatch2::Dispatch2<wl_keyboard::WlKeyboard, State
                 }
             }
             wl_keyboard::Event::Leave { surface, .. } => {
-                if state.target_of(&surface).is_some() {
+                let ours = state.target_of(&surface).is_some()
+                    || state.open_menus.iter().any(|m| m.popup.wl_surface() == &surface);
+                if ours {
                     state.focused = false;
                     state.release_all_keys();
-                    if !state.popups.is_empty() {
-                        // Close the guest's open menu: nothing else would dismiss it.
-                        state.input.key(0x01, true);
-                        state.input.key(0x01, false);
-                    }
+                    // The keyboard left CoreFerry, not just moved to one of its menus (which takes
+                    // it as it opens): close the guest's open menu, as nothing else would.
+                    let timer = calloop::timer::Timer::from_duration(Duration::from_millis(120));
+                    let _ = state.loop_handle.insert_source(timer, |_, _, st: &mut State| {
+                        if !st.focused {
+                            st.close_menus(0);
+                            if !st.popups.is_empty() {
+                                st.input.key(0x01, true);
+                                st.input.key(0x01, false);
+                            }
+                        }
+                        calloop::timer::TimeoutAction::Drop
+                    });
+                }
+            }
+            wl_keyboard::Event::Key { key, state: WEnum::Value(ks), .. } if !state.open_menus.is_empty() => {
+                if ks == wl_keyboard::KeyState::Pressed {
+                    state.menu_key(key);
                 }
             }
             wl_keyboard::Event::Key { key, state: WEnum::Value(ks), .. } => {
@@ -1191,6 +1640,15 @@ fn main() -> Result<()> {
         tops: HashMap::new(),
         popups: HashMap::new(),
         focused_top: None,
+        menu_style: menu::Style::from_desktop(),
+        menu_titles: Vec::new(),
+        strip: None,
+        menu_cache: HashMap::new(),
+        open_menus: Vec::new(),
+        pending_menu: None,
+        strip_hover: None,
+        last_press: None,
+        no_grab: HashSet::new(),
         missing_since: None,
         loop_handle: event_loop.handle(),
         app_frontmost: false,

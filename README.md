@@ -18,7 +18,13 @@ This is an early prototype. Each run shows one app, each of its windows as a Lin
     closing one closes the Mac window (the agent, below)
   - its menus, pop-overs and sheets become xdg popups of the window they belong to, so they can
     extend past it
-  - the app's part of the macOS menu bar becomes a strip above each window
+  - the app's menu bar becomes a native menu bar above each window (`src/menu.rs`): the agent reads
+    the app's menus through Accessibility (titles, shortcuts, checkmarks, submenus, enabled state),
+    CoreFerry draws them in the desktop's font and colour scheme, and picking an item has the agent
+    press it. Shortcuts are shown as the Linux keys that send them (Ctrl for ⌘). Without the agent,
+    the strip is the guest's menu bar, cropped from the VNC screen
+  - context menus grab like Linux menus (a click outside closes them, in the guest too), and every
+    popup is kept on the Linux screen
 - **Input:** pointer and raw evdev scancodes go back over VNC (`src/rfb.rs`, `src/keymap.rs`). QEMU's
   extended key event carries the scancodes, so the guest's keyboard layout applies. Ctrl is sent as ⌘.
 - **Moving windows:** when macOS starts moving its window under a drag, the drag is handed to the
@@ -63,12 +69,13 @@ host can run these steps over SSH.
 
 ## Known limits
 
-- The menu-bar strip is still cropped from the VNC screen, and so is any window until its first
-  captured frame of the right size arrives (just after it opens or resizes).
+- A window that has just resized is cropped from the VNC screen until its first captured frame of
+  the new size arrives.
 - The agent captures the window from its display, so it keeps the guest window whole on the
   display, moving it back (Accessibility) when it goes past an edge. A window larger than the guest
   display is cut.
-- The menu-bar strip shows on every window of the app, not only the focused one.
+- Menu items that are custom views (a search field, Safari's zoom buttons) show only their titles,
+  and menu items have no icons.
 - The display is drawn at 1x. Corners use a fixed radius rather than the window's real shape.
 - `upstream/` (reims-vgpu checkout, git-ignored) is reference material and the source build.
 

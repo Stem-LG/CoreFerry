@@ -9,6 +9,10 @@
 //   open FerryProbe.app --args --stream <App Name> [--commands <fifo>]
 //       one line per frame of each window:   frame <window id> <surface id> <width> <height>
 //       and from the FIFO, one command per line:  raise <window id> | close <window id>
+//                                                 | menu <path> | press <path>
+//       the app's menu bar's titles, whenever they change:  menubar <JSON array of titles>
+//       a menu's items, as asked:                           menu <path> <JSON array of items>
+//       where a path is the menu bar item's index, then each item's index, joined by dots.
 //   open FerryProbe.app --args <App Name> [seconds]
 //       the probe: prints each frame's surface, then a summary.
 import AppKit
@@ -163,11 +167,144 @@ func moveWindow(pid: pid_t, frame: CGRect, to origin: CGPoint) -> Bool {
     return AXUIElementSetAttributeValue(win, kAXPositionAttribute as CFString, v) == .success
 }
 
+// MARK: - Menus
+
+/// The app the agent streams, for its menu bar.
+var streamedApp = ""
+
+func appPid() -> pid_t? {
+    NSWorkspace.shared.runningApplications.first { $0.localizedName == streamedApp }?.processIdentifier
+}
+
+func ax(_ e: AXUIElement, _ attr: String) -> CFTypeRef? {
+    var v: CFTypeRef?
+    return AXUIElementCopyAttributeValue(e, attr as CFString, &v) == .success ? v : nil
+}
+
+func axChildren(_ e: AXUIElement) -> [AXUIElement] {
+    (ax(e, kAXChildrenAttribute) as? [AXUIElement]) ?? []
+}
+
+/// The app's menu bar items.
+func menuBarItems() -> [AXUIElement] {
+    guard let pid = appPid(), let bar = ax(AXUIElementCreateApplication(pid), kAXMenuBarAttribute) else { return [] }
+    return axChildren(bar as! AXUIElement)
+}
+
+/// The menu item (or menu bar item) at `path`.
+func menuElement(_ path: [Int]) -> AXUIElement? {
+    let bar = menuBarItems()
+    guard let first = path.first, first < bar.count else { return nil }
+    var e = bar[first]
+    for i in path.dropFirst() {
+        guard let menu = axChildren(e).first else { return nil }
+        let items = axChildren(menu)
+        guard i < items.count else { return nil }
+        e = items[i]
+    }
+    return e
+}
+
+/// The items of the menu under the menu (bar) item at `path`. With `open`, a menu of the menu bar
+/// is opened in the guest first and cancelled after: macOS brings a menu's items up to date
+/// (enabled, checked, the items of menus such as History) only as it opens.
+func menuItems(_ path: [Int], open: Bool = false) -> [[String: Any]] {
+    guard let e = menuElement(path), let menu = axChildren(e).first else { return [] }
+    var opened = false
+    if open && path.count == 1 {
+        AXUIElementSetMessagingTimeout(e, 0.5)
+        opened = AXUIElementPerformAction(e, kAXPressAction as CFString) == .success
+    }
+    defer {
+        if opened { AXUIElementPerformAction(menu, kAXCancelAction as CFString) }
+    }
+    var items: [[String: Any]] = axChildren(menu).map { item in
+        let title = ax(item, kAXTitleAttribute) as? String ?? ""
+        let enabled = ax(item, kAXEnabledAttribute) as? Bool ?? false
+        var d: [String: Any] = ["t": title, "e": enabled]
+        if title.isEmpty && !enabled { d["sep"] = true }
+        if let k = ax(item, kAXMenuItemCmdCharAttribute) as? String, !k.isEmpty {
+            d["k"] = k
+            d["m"] = ax(item, kAXMenuItemCmdModifiersAttribute) as? Int ?? 0
+        } else if let g = ax(item, kAXMenuItemCmdGlyphAttribute) as? Int, g != 0 {
+            d["g"] = g
+            d["m"] = ax(item, kAXMenuItemCmdModifiersAttribute) as? Int ?? 0
+        }
+        if let mark = ax(item, kAXMenuItemMarkCharAttribute) as? String, !mark.isEmpty { d["x"] = true }
+        // An alternate (shown in place of the item before it while a modifier is held) names its
+        // primary item.
+        if let sub = axChildren(item).first, (ax(sub, kAXRoleAttribute) as? String) == kAXMenuRole { d["s"] = true }
+        return d
+    }
+    // Alternates (an item macOS shows in place of the one before it while a modifier is held):
+    // Accessibility does not say which items they are. One has the key of the item just before
+    // it, with its title, or with only Option added.
+    for n in items.indices.dropFirst() {
+        let (a, b) = (items[n - 1], items[n])
+        guard let k = b["k"] as? String, k == a["k"] as? String,
+              let ma = a["m"] as? Int, let mb = b["m"] as? Int, ma != mb else { continue }
+        if (b["t"] as? String) == (a["t"] as? String) || mb == ma | 2 { items[n]["alt"] = true }
+    }
+    return items
+}
+
+func json(_ v: Any) -> String {
+    guard let data = try? JSONSerialization.data(withJSONObject: v) else { return "[]" }
+    return String(decoding: data, as: UTF8.self)
+}
+
+/// The menu bar's titles as last told the host.
+var lastMenuBar = ""
+
+/// Tells the host the menu bar's titles where they changed (or always, with `force`).
+func reportMenuBar(force: Bool = false) {
+    let titles = menuBarItems().map { ax($0, kAXTitleAttribute) as? String ?? "" }
+    let line = json(titles)
+    if force || line != lastMenuBar, !titles.isEmpty {
+        lastMenuBar = line
+        say("menubar \(line)")
+    }
+}
+
+func parsePath(_ s: Substring) -> [Int]? {
+    let p = s.split(separator: ".").compactMap { Int($0) }
+    return p.isEmpty ? nil : p
+}
+
 /// Carries out a command from the host (`raise <id>`, `close <id>`) on the app's window `id`:
 /// raise makes it the app's key window and the app the active one, as a click on it would; close
 /// presses its close button.
 func command(_ line: String) async {
     let f = line.split(separator: " ")
+    switch (f.first, f.count) {
+    case ("menus", 1):
+        reportMenuBar(force: true)
+        return
+    case ("menu", 2), ("menu!", 2):
+        if let p = parsePath(f[1]) {
+            let t = Date()
+            let items = menuItems(p, open: f[0] == "menu!")
+            if timing { fputs("\(f[0]) \(f[1]): \(Int(-t.timeIntervalSinceNow * 1000)) ms\n", stderr) }
+            say("menu \(f[1]) \(json(items))")
+        }
+        return
+    case ("attrs", 2):
+        if let p = parsePath(f[1]), let e = menuElement(p) {
+            var names: CFArray?
+            AXUIElementCopyAttributeNames(e, &names)
+            let list = (names as? [String] ?? []).map { "\($0)=\(ax(e, $0).map { "\($0)".replacingOccurrences(of: "\n", with: " ") }?.prefix(50) ?? "nil")" }
+            say("attrs \(f[1]) \(list.joined(separator: " | "))")
+        }
+        return
+    case ("press", 2):
+        if let p = parsePath(f[1]), let e = menuElement(p) {
+            NSRunningApplication(processIdentifier: appPid() ?? 0)?.activate()
+            AXUIElementPerformAction(e, kAXPressAction as CFString)
+        }
+        return
+    default:
+        break
+    }
     guard f.count == 2, let id = CGWindowID(f[1]),
           let content = try? await SCShareableContent.excludingDesktopWindows(true, onScreenWindowsOnly: false),
           let w = content.windows.first(where: { $0.windowID == id }),
@@ -349,10 +486,24 @@ func streamApp(_ app: String, commands: String?) async -> Never {
             }
             var line: UnsafeMutablePointer<CChar>? = nil
             var cap = 0
+            // One command at a time: a menu opened to be read must be closed before the next.
             while getline(&line, &cap, f) > 0 {
                 let text = String(cString: line!).trimmingCharacters(in: .whitespacesAndNewlines)
-                Task { await command(text) }
+                let done = DispatchSemaphore(value: 0)
+                Task {
+                    await command(text)
+                    done.signal()
+                }
+                done.wait()
             }
+        }
+    }
+    streamedApp = app
+    // The menu bar changes with the app's state (a document window, a tab): watch its titles.
+    Thread.detachNewThread {
+        while true {
+            reportMenuBar()
+            Thread.sleep(forTimeInterval: 0.5)
         }
     }
     let capturer = Capturer(app: app)
