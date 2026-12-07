@@ -2,6 +2,7 @@
 name = "coreferry"
 version = "0.2.0"
 edition = "2024"
+authors = ["Louay Ghanney"]
 license = "GPL-3.0-or-later"
 description = "Run macOS, or single Mac apps, as Linux windows"
 

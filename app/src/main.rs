@@ -358,7 +358,7 @@ fn build(gapp: &adw::Application) {
                 adw::AboutDialog::builder()
                     .application_name("CoreFerry")
                     .application_icon(APP_ID)
-                    .developer_name("Corethic")
+                    .developer_name("Louay Ghanney")
                     .version(env!("CARGO_PKG_VERSION"))
                     .comments("Run macOS, or single Mac apps, as Linux windows.")
                     .license_type(gtk::License::Gpl30)
