@@ -7,6 +7,12 @@ the guest hardware-accelerated Metal on the host's Vulkan GPU.
 This is an early prototype. Each run of `ferry-proto` shows one app, each of its windows as a Linux
 window of its own; the CoreFerry app (below) starts and stops macOS and opens and closes apps.
 
+[![CoreFerry demo: Calculator, Notes and Safari from macOS as Linux windows](docs/media/coreferry-demo.jpg)](docs/media/coreferry-demo.mp4)
+
+[Watch the demo](docs/media/coreferry-demo.mp4) (2½ min): starting macOS for apps only, opening Mac apps
+as Linux windows, then shutting down and starting the full macOS desktop. Boot and shutdown waits are
+shown at 4× speed.
+
 ## How it works today
 
 - **Frames:** QEMU's VNC server, on `127.0.0.1:5915`. reims-vgpu reads each display back from the GPU into
