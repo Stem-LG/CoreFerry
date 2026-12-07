@@ -37,10 +37,16 @@ takes a while and needs sudo for packages). Then check: `reims-ctl doctor`.
 
 ## 3. Get CoreFerry
 
-Either download the latest `CoreFerry-x86_64.AppImage` from the project's releases, or build it:
+Either download the latest `CoreFerry-x86_64.AppImage`:
 
 ```sh
-git clone <CoreFerry repository URL> CoreFerry && cd CoreFerry
+curl -fLO https://github.com/corethic/CoreFerry/releases/latest/download/CoreFerry-x86_64.AppImage
+```
+
+or build it:
+
+```sh
+git clone https://github.com/corethic/CoreFerry CoreFerry && cd CoreFerry
 # needs Rust (rustup.rs), gtk4 and libadwaita development packages, squashfs-tools
 RUNTIME_FROM=/path/to/any/type-2.AppImage sh scripts/build-appimage.sh
 #   or: APPIMAGE_RUNTIME=/path/to/runtime-x86_64 (github.com/AppImage/type2-runtime/releases)
