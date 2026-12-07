@@ -47,7 +47,7 @@ CoreFerry needs x86-64 Linux with KVM and a Vulkan GPU, a GTK 4 / libadwaita 1.6
 and [reims-vgpu](https://github.com/steelbrain/reims-vgpu)'s `reims-ctl`.
 
 **By hand.** Download `CoreFerry-x86_64.AppImage` from the
-[releases](https://github.com/corethic/CoreFerry/releases/latest) and run `./CoreFerry-x86_64.AppImage install`: it
+[releases](https://github.com/Stem-LG/CoreFerry/releases/latest) and run `./CoreFerry-x86_64.AppImage install`: it
 moves to `~/AppImages` and shows in the app grid. Open CoreFerry and press **Set Up macOS…**: it
 makes the VM and downloads macOS's installer; you install macOS in the VM's window (about an hour,
 mostly waiting) and make your account; then **Type It for Me** (or one command you type in the Mac's
@@ -55,7 +55,7 @@ Terminal) lets CoreFerry finish: SSH, signing in at startup, its agent and permi
 
 **With an AI agent.** If you have one (Claude Code, Codex, …) on this computer, paste it this:
 
-> Install CoreFerry on this computer by following INSTALL-AGENT.md in https://github.com/corethic/CoreFerry.
+> Install CoreFerry on this computer by following INSTALL-AGENT.md in https://github.com/Stem-LG/CoreFerry.
 > Ask me before every sudo, and tell me when it's my turn to install macOS in the VM's window.
 
 It checks the computer, installs what is missing, gets the AppImage into `~/AppImages` with its
