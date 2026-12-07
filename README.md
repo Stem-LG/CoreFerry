@@ -179,3 +179,18 @@ host can run these steps over SSH.
   the protocol, or with `FERRY_NO_DMABUF=1`, the pixels are copied into shm buffers.
 - Measured: 90-100 frames/s for Calculator (230x408), 60-100 for Safari (1324x941), against 35-56
   for the VNC path. Frames only come when the window changes.
+
+## Credits
+
+CoreFerry is built on [reims-vgpu](https://github.com/steelbrain/reims-vgpu) (its VMs, GPU and
+`reims-ctl`) and [QEMU](https://www.qemu.org), boots macOS with
+[OpenCore](https://github.com/acidanthera/OpenCorePkg), and takes its idea from
+[WinBoat](https://github.com/winboat-org/winboat) and its setup's shape from its sibling
+[WSM](https://github.com/mxhm11cr/WSM). [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md) credits them
+and the libraries in its binaries, with how their licences apply.
+
+## Licence
+
+CoreFerry is free software under the [GNU General Public License, version 3 or later](LICENSE).
+The patches in `patches/` keep the licences of the projects they change (see
+[THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md)).

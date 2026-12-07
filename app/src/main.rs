@@ -361,6 +361,9 @@ fn build(gapp: &adw::Application) {
                     .developer_name("Corethic")
                     .version(env!("CARGO_PKG_VERSION"))
                     .comments("Run macOS, or single Mac apps, as Linux windows.")
+                    .license_type(gtk::License::Gpl30)
+                    .website("https://github.com/corethic/CoreFerry")
+                    .issue_url("https://github.com/corethic/CoreFerry/issues")
                     .build()
                     .present(Some(&app.ui.window));
             }))

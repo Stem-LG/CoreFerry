@@ -37,6 +37,8 @@ cp app/data/app.corethic.CoreFerry.svg "$APPDIR/usr/share/icons/hicolor/scalable
 mkdir -p "$APPDIR/usr/share/coreferry/scripts" "$APPDIR/usr/share/coreferry/guest/prebuilt"
 cp scripts/disable-sip.sh "$APPDIR/usr/share/coreferry/scripts/"
 cp guest/prebuilt/coreferry-guest.tar.gz "$APPDIR/usr/share/coreferry/guest/prebuilt/"
+# Credits, and the licences of what the binaries are built with.
+cp THIRD_PARTY_NOTICES.md THIRD_PARTY_LICENSES.txt "$APPDIR/usr/share/coreferry/"
 # The AppImage's top level: its desktop entry, icon and entry point.
 cp app/data/app.corethic.CoreFerry.desktop app/data/app.corethic.CoreFerry.svg "$APPDIR/"
 ln -s app.corethic.CoreFerry.svg "$APPDIR/.DirIcon"
