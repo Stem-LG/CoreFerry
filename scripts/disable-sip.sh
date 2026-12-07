@@ -14,7 +14,7 @@ VM=${1:-mac}
 CSR=${2:-0x0fef}
 DIR="$HOME/.local/share/reims-ctl/vms/$VM"
 IMG="$DIR/opencore.qcow2"
-QEMU_IMG=${QEMU_IMG:-$(command -v qemu-img || echo "$HOME/.cache/reims-ctl/qemu-build-linux-x86_64/qemu-img")}
+QEMU_IMG=${QEMU_IMG:-$(command -v qemu-img || { [ -x "$HOME/.local/share/reims-ctl/qemu/current/bin/qemu-img" ] && echo "$HOME/.local/share/reims-ctl/qemu/current/bin/qemu-img"; } || echo "$HOME/.cache/reims-ctl/qemu-build-linux-x86_64/qemu-img")}
 
 [ -f "$IMG" ] || { echo "no OpenCore image at $IMG" >&2; exit 1; }
 if "$HOME/.cargo/bin/reims-ctl" show "$VM" | grep -q 'state *running'; then

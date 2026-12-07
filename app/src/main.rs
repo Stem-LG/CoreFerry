@@ -2,7 +2,10 @@
 //! none for apps alone; open or close Mac apps as Linux windows (ferry-proto); stats; settings.
 
 mod backend;
+mod cli;
 mod settings;
+mod setup;
+mod wizard;
 
 use std::cell::{Cell, RefCell};
 use std::collections::{HashMap, VecDeque};
@@ -21,6 +24,11 @@ const POLL: Duration = Duration::from_millis(1500);
 const CPU_HISTORY: usize = 60;
 
 fn main() -> glib::ExitCode {
+    // `coreferry install`, `coreferry setup …`: no window.
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    if let Some(code) = cli::main(&args) {
+        return glib::ExitCode::from(code as u8);
+    }
     let app = adw::Application::builder()
         .application_id(APP_ID)
         .flags(gio::ApplicationFlags::HANDLES_COMMAND_LINE)
@@ -74,6 +82,7 @@ struct Ui {
     // The macOS page.
     status: adw::StatusPage,
     spinner: adw::Spinner,
+    set_up: gtk::Button,
     start_desktop: gtk::Button,
     start_apps: gtk::Button,
     stop: gtk::Button,
@@ -174,10 +183,11 @@ fn build(gapp: &adw::Application) {
     let start_apps = pill("Start for Apps Only", None);
     start_apps.set_tooltip_text(Some("Boot macOS with no desktop window: its apps open as Linux windows"));
     let stop = pill("Shut Down", Some("destructive-action"));
+    let set_up = pill("Set Up macOS…", Some("suggested-action"));
     let force = gtk::Button::builder().label("Force Off").halign(gtk::Align::Center).build();
     force.add_css_class("flat");
     let buttons = gtk::Box::builder().orientation(gtk::Orientation::Vertical).spacing(12).halign(gtk::Align::Center).build();
-    for w in [spinner.upcast_ref::<gtk::Widget>(), start_desktop.upcast_ref(), start_apps.upcast_ref(), stop.upcast_ref(), force.upcast_ref()] {
+    for w in [spinner.upcast_ref::<gtk::Widget>(), set_up.upcast_ref(), start_desktop.upcast_ref(), start_apps.upcast_ref(), stop.upcast_ref(), force.upcast_ref()] {
         buttons.append(w);
     }
     let status = adw::StatusPage::builder().icon_name("computer-symbolic").title("macOS").child(&buttons).build();
@@ -271,6 +281,7 @@ fn build(gapp: &adw::Application) {
 
     // ---- Window
     let menu = gio::Menu::new();
+    menu.append(Some("Set Up a New Mac…"), Some("app.setup"));
     menu.append(Some("Refresh App List"), Some("app.refresh-apps"));
     menu.append(Some("Settings"), Some("app.settings"));
     menu.append(Some("About CoreFerry"), Some("app.about"));
@@ -299,6 +310,7 @@ fn build(gapp: &adw::Application) {
             toasts,
             status,
             spinner,
+            set_up: set_up.clone(),
             start_desktop: start_desktop.clone(),
             start_apps: start_apps.clone(),
             stop: stop.clone(),
@@ -331,6 +343,7 @@ fn build(gapp: &adw::Application) {
         queued: RefCell::new(Vec::new()),
     });
 
+    set_up.connect_clicked(glib::clone!(#[weak] app, move |_| wizard::show(&app)));
     start_desktop.connect_clicked(glib::clone!(#[weak] app, move |_| start_vm(&app, false)));
     start_apps.connect_clicked(glib::clone!(#[weak] app, move |_| start_vm(&app, true)));
     stop.connect_clicked(glib::clone!(#[weak] app, move |_| stop_vm(&app, false)));
@@ -351,6 +364,9 @@ fn build(gapp: &adw::Application) {
                     .build()
                     .present(Some(&app.ui.window));
             }))
+            .build(),
+        gio::ActionEntry::builder("setup")
+            .activate(glib::clone!(#[weak] app, move |_: &adw::Application, _, _| wizard::show(&app)))
             .build(),
         gio::ActionEntry::builder("refresh-apps")
             .activate(glib::clone!(#[weak] app, move |_: &adw::Application, _, _| {
@@ -759,8 +775,10 @@ fn refresh(app: &App) {
     let booting = vm.running && !app.pending.borrow().is_empty();
     let ui = &app.ui;
 
+    let setup = setup::SetupState::load();
+    let unfinished = vm.exists && setup.vm == s.vm && setup.stage != "ready" && !setup.stage.is_empty();
     let (title, description) = if !vm.exists && busy.is_none() {
-        ("No macOS VM".to_string(), format!("reims-ctl has no VM named “{}”. Choose one in Settings.", s.vm))
+        ("Set Up macOS".to_string(), "CoreFerry makes a virtual Mac for you: you install macOS in it, CoreFerry does the rest.".to_string())
     } else if !vm.running {
         ("macOS Is Off".into(), "Start it in its own window, or for apps alone: they open as Linux windows.".into())
     } else if vm.headless {
@@ -783,6 +801,8 @@ fn refresh(app: &App) {
     ui.status.set_description(Some(&glib::markup_escape_text(&description)));
     let working = busy.is_some() || booting;
     ui.spinner.set_visible(working);
+    ui.set_up.set_visible((!vm.exists || unfinished) && busy.is_none());
+    ui.set_up.set_label(if unfinished { "Continue Setup…" } else { "Set Up macOS…" });
     ui.start_desktop.set_visible(vm.exists && !vm.running && busy.is_none());
     ui.start_apps.set_visible(vm.exists && !vm.running && busy.is_none());
     ui.stop.set_visible(vm.running && busy.is_none());
@@ -964,6 +984,7 @@ fn show_settings(app: &Rc<App>) {
             radius: radius.value() as u32,
             quit_app_on_close: quit.is_active(),
             stop_when_idle: idle.is_active(),
+            ..app.settings.borrow().clone()
         };
         let vm_changed = new.vm != app.settings.borrow().vm;
         new.save();

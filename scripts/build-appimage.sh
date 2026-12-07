@@ -33,6 +33,10 @@ mkdir -p "$APPDIR/usr/bin" "$APPDIR/usr/share/applications" "$APPDIR/usr/share/i
 cp target/release/coreferry target/release/ferry-proto "$APPDIR/usr/bin/"
 cp app/data/app.corethic.CoreFerry.desktop "$APPDIR/usr/share/applications/"
 cp app/data/app.corethic.CoreFerry.svg "$APPDIR/usr/share/icons/hicolor/scalable/apps/"
+# What setup uses: the SIP switch for a new VM's OpenCore image, and the guest agent, prebuilt.
+mkdir -p "$APPDIR/usr/share/coreferry/scripts" "$APPDIR/usr/share/coreferry/guest/prebuilt"
+cp scripts/disable-sip.sh "$APPDIR/usr/share/coreferry/scripts/"
+cp guest/prebuilt/coreferry-guest.tar.gz "$APPDIR/usr/share/coreferry/guest/prebuilt/"
 # The AppImage's top level: its desktop entry, icon and entry point.
 cp app/data/app.corethic.CoreFerry.desktop app/data/app.corethic.CoreFerry.svg "$APPDIR/"
 ln -s app.corethic.CoreFerry.svg "$APPDIR/.DirIcon"

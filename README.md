@@ -35,6 +35,26 @@ window of its own; the CoreFerry app (below) starts and stops macOS and opens an
 - **Moving windows:** when macOS starts moving its window under a drag, the drag is handed to the
   compositor (`xdg_toplevel.move`).
 
+## Install
+
+CoreFerry needs x86-64 Linux with KVM and a Vulkan GPU, a GTK 4 / libadwaita 1.6+ desktop (GNOME),
+and [reims-vgpu](https://github.com/steelbrain/reims-vgpu)'s `reims-ctl`.
+
+**By hand.** Download `CoreFerry-x86_64.AppImage` and run `./CoreFerry-x86_64.AppImage install`: it
+moves to `~/AppImages` and shows in the app grid. Open CoreFerry and press **Set Up macOS…**: it
+makes the VM and downloads macOS's installer; you install macOS in the VM's window (about an hour,
+mostly waiting) and make your account; then **Type It for Me** (or one command you type in the Mac's
+Terminal) lets CoreFerry finish: SSH, signing in at startup, its agent and permissions.
+
+**With an AI agent.** If you have one (Claude Code, Codex, …) on this computer, paste it this:
+
+> Install CoreFerry on this computer by following INSTALL-AGENT.md in <CoreFerry repository URL>.
+> Ask me before every sudo, and tell me when it's my turn to install macOS in the VM's window.
+
+It checks the computer, installs what is missing, gets the AppImage into `~/AppImages` with its
+desktop entry, makes the VM and, once you have clicked through Apple's installer, does the rest
+(`coreferry setup …`, see [INSTALL-AGENT.md](INSTALL-AGENT.md)).
+
 ## The CoreFerry app
 
 `coreferry` (in `app/`, GTK 4 and libadwaita) is the window that drives it all:
@@ -52,7 +72,19 @@ window of its own; the CoreFerry app (below) starts and stops macOS and opens an
   the VM's CPUs, memory, resolution and audio (`reims-ctl set`, applied at its next start).
 
 It also takes `--start-desktop`, `--start-apps`, `--shut-down`, `--open APP` and `--close APP`, in a
-new instance or passed to the running one (the launcher's menu uses the first three).
+new instance or passed to the running one (the launcher's menu uses the first three), and, with no
+window, `install` and `setup check | create | open-installer | connect | finish | status`
+(`coreferry help`).
+
+**Setup** (the dialog, or `coreferry setup`): `reims-ctl create NAME --macos=tahoe` (Apple's recovery
+image), `reims-ctl set` for its VNC display and frame socket, and SIP off in its OpenCore image
+(`scripts/disable-sip.sh`). After the user installs macOS, a one-shot HTTP server here (the guest
+reaches the host at 10.0.2.2) serves a script that `curl …|sudo sh` runs in the Mac: SSH with a key
+of CoreFerry's (`~/.config/coreferry/id_ed25519`), passwordless sudo, auto-login (`/etc/kcpassword`),
+no sleep. CoreFerry types that command over VNC with QEMU's scancode extension (US layout). Then
+over SSH it unpacks the prebuilt agent (`guest/prebuilt/coreferry-guest.tar.gz`) and grants it
+Screen Recording and Accessibility (`grant.sh`, SIP being off). The VM's host is
+`coreferry-NAME` in `~/.config/coreferry/ssh_config`, which `~/.ssh/config` includes.
 
 ### AppImage
 

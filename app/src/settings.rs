@@ -24,6 +24,10 @@ pub struct Settings {
     pub stop_when_idle: bool,
     /// Quit the Mac app too when its CoreFerry session is closed from here.
     pub quit_app_on_close: bool,
+    /// The VM's VNC address and frame socket, for ferry-proto; empty for its defaults
+    /// (127.0.0.1:5915, `$XDG_RUNTIME_DIR/coreferry-surfaces.sock`).
+    pub vnc: String,
+    pub surfaces: String,
 }
 
 impl Default for Settings {
@@ -37,6 +41,8 @@ impl Default for Settings {
             radius: 26,
             stop_when_idle: false,
             quit_app_on_close: true,
+            vnc: String::new(),
+            surfaces: String::new(),
         }
     }
 }

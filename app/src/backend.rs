@@ -324,6 +324,12 @@ pub fn open_app(s: &Settings, app: &str) -> Result<()> {
         }
     }
     cmd.arg(ferry).arg(app).args(["--ssh", &s.ssh, "--radius", &s.radius.to_string()]);
+    if !s.vnc.is_empty() {
+        cmd.args(["--vnc", &s.vnc]);
+    }
+    if !s.surfaces.is_empty() {
+        cmd.args(["--surfaces", &s.surfaces]);
+    }
     if !s.ctrl_is_cmd {
         cmd.arg("--no-ctrl-cmd");
     }
