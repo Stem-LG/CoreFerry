@@ -45,7 +45,11 @@ pub fn ensure(ssh: &str, app: &str) -> Result<()> {
         std::fs::create_dir_all(icon.parent().unwrap())?;
         std::fs::write(&icon, png)?;
     }
-    let exe = std::env::current_exe()?;
+    // Run from CoreFerry's AppImage, through the bundled loader: `run`, which starts it.
+    let exe = match std::env::var_os("FERRY_EXE") {
+        Some(e) => PathBuf::from(e),
+        None => std::env::current_exe()?,
+    };
     let entry = format!(
         "[Desktop Entry]\n\
          Type=Application\n\

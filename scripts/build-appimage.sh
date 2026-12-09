@@ -1,7 +1,7 @@
 #!/bin/sh
 # Builds dist/CoreFerry-x86_64.AppImage: the CoreFerry window (coreferry) and ferry-proto, which
-# shows Mac apps in Linux windows. GTK 4 and libadwaita (1.6 or later) come from the system, as on
-# any GNOME desktop; reims-ctl (reims-vgpu's) must be installed, and the VM reachable over ssh.
+# shows Mac apps in Linux windows, with the libraries they need (GTK 4, libadwaita, glibc…) taken
+# from this system; reims-ctl (reims-vgpu's) must be installed, and the VM reachable over ssh.
 #
 # An AppImage is the AppImage runtime (a small static ELF) followed by a squashfs of the app. The
 # runtime comes from APPIMAGE_RUNTIME, a runtime file (such as runtime-x86_64 from
@@ -30,7 +30,35 @@ cargo build --release -p coreferry -p ferry-proto
 
 rm -rf "$APPDIR"
 mkdir -p "$APPDIR/usr/bin" "$APPDIR/usr/share/applications" "$APPDIR/usr/share/icons/hicolor/scalable/apps"
-cp target/release/coreferry target/release/ferry-proto "$APPDIR/usr/bin/"
+cp target/release/coreferry "$APPDIR/usr/bin/"
+# Everything both binaries load, glibc and its loader included: the AppImage runs on distributions
+# older than this one, with no GTK 4 or libadwaita installed. Only the graphics stack is the system's.
+python3 scripts/bundle-libs.py "$APPDIR/usr/lib" target/release/coreferry target/release/ferry-proto \
+    --notices "$APPDIR/usr/share/coreferry"
+# GTK's settings schemas, which it aborts without.
+mkdir -p "$APPDIR/usr/share/glib-2.0/schemas"
+cp /usr/share/glib-2.0/schemas/org.gtk.gtk4.*.xml "$APPDIR/usr/share/glib-2.0/schemas/"
+glib-compile-schemas "$APPDIR/usr/share/glib-2.0/schemas"
+# The symbolic icons the window uses, for systems without the Adwaita icon theme.
+for icon in application-x-executable computer dialog-warning object-select open-menu preferences-system \
+        system-software-install power-profile-performance view-app-grid; do
+    f=$(find /usr/share/icons/Adwaita/symbolic -name "$icon-symbolic.svg" -print -quit)
+    [ -n "$f" ] || { echo "missing icon $icon" >&2; exit 1; }
+    cp "$f" "$APPDIR/usr/share/icons/"  # loose, in the search path the window adds
+done
+# ferry-proto runs from a copy outside the AppImage (its windows outlive the CoreFerry window), so
+# it gets a directory of its own to copy: the binary, its libraries, and `run`, which starts it.
+FERRY="$APPDIR/usr/libexec/ferry-proto"
+mkdir -p "$FERRY"
+cp target/release/ferry-proto "$FERRY/"
+python3 scripts/bundle-libs.py "$FERRY/lib" target/release/ferry-proto
+cat > "$FERRY/run" <<'RUN'
+#!/bin/sh
+D="$(dirname "$(readlink -f "$0")")"
+export FERRY_EXE="$D/run"
+exec "$D/lib/ld-linux-x86-64.so.2" --library-path "$D/lib" --argv0 ferry-proto "$D/ferry-proto" "$@"
+RUN
+chmod +x "$FERRY/run"
 cp app/data/app.corethic.CoreFerry.desktop "$APPDIR/usr/share/applications/"
 cp app/data/app.corethic.CoreFerry.svg "$APPDIR/usr/share/icons/hicolor/scalable/apps/"
 # What setup uses: the SIP switch for a new VM's OpenCore image, and the guest agent, prebuilt.
@@ -45,9 +73,11 @@ ln -s app.corethic.CoreFerry.svg "$APPDIR/.DirIcon"
 cat > "$APPDIR/AppRun" <<'RUN'
 #!/bin/sh
 HERE="$(dirname "$(readlink -f "$0")")"
-export PATH="$HERE/usr/bin:$PATH"
 export XDG_DATA_DIRS="$HERE/usr/share:${XDG_DATA_DIRS:-/usr/local/share:/usr/share}"
-exec "$HERE/usr/bin/coreferry" "$@"
+export COREFERRY_EXE="$HERE/usr/bin/coreferry"
+# The bundled loader and libraries; programs CoreFerry starts (ssh, systemd-run…) use the system's.
+exec "$HERE/usr/lib/ld-linux-x86-64.so.2" --library-path "$HERE/usr/lib" --argv0 coreferry \
+    "$HERE/usr/bin/coreferry" "$@"
 RUN
 chmod +x "$APPDIR/AppRun"
 

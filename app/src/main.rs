@@ -159,7 +159,8 @@ fn run_cmd(app: &Rc<App>, cmd: Cmd) {
 fn build(gapp: &adw::Application) {
     // Our icon, where it is not installed (run from the build tree or an AppImage).
     if let Some(display) = gtk::gdk::Display::default() {
-        if let Ok(exe) = std::env::current_exe() {
+        {
+            let exe = backend::self_exe();
             if let Some(share) = exe.parent().and_then(|d| d.parent()).map(|d| d.join("share/icons")) {
                 gtk::IconTheme::for_display(&display).add_search_path(share);
             }
@@ -277,7 +278,7 @@ fn build(gapp: &adw::Application) {
     let ferry_group = adw::PreferencesGroup::builder().title("CoreFerry").build();
     stat(&ferry_group, "apps", "Open Apps", false);
     stats_page.add(&ferry_group);
-    stack.add_titled_with_icon(&stats_page, Some("stats"), "Stats", "utilities-system-monitor-symbolic");
+    stack.add_titled_with_icon(&stats_page, Some("stats"), "Stats", "power-profile-performance-symbolic");
 
     // ---- Window
     let menu = gio::Menu::new();
@@ -551,8 +552,12 @@ fn poll(app: &Rc<App>) {
             let st = match st {
                 Ok(st) => st,
                 Err(e) => {
+                    // No VM to show (reims-ctl missing, most often): the Set Up page, whose checks
+                    // say what is missing, with the reason.
                     *app.vm.borrow_mut() = VmStatus::default();
-                    app.ui.status.set_description(Some(&glib::markup_escape_text(&format!("reims-ctl: {e}"))));
+                    refresh(app);
+                    let why = format!("CoreFerry runs macOS with reims-ctl, from reims-vgpu. reims-ctl: {e}");
+                    app.ui.status.set_description(Some(&glib::markup_escape_text(&why)));
                     return;
                 }
             };

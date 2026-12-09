@@ -283,28 +283,57 @@ pub fn sessions() -> Vec<String> {
 /// ferry-proto: next to this binary; out of an AppImage, a copy under `~/.local/share`, as the
 /// AppImage's mount goes when this window closes and the apps it started live on.
 pub fn ferry_binary() -> Result<PathBuf> {
-    let exe = std::env::current_exe().map_err(|e| e.to_string())?;
-    let beside = exe.with_file_name("ferry-proto");
-    if !beside.is_file() {
-        return Err(format!("ferry-proto is missing beside {}", exe.display()));
-    }
-    if std::env::var_os("APPIMAGE").is_none() {
+    let exe = self_exe();
+    // In the AppImage: ferry-proto, its libraries and `run`, copied out of the AppImage so that the
+    // apps' windows outlive it, and refreshed when the AppImage brings a different ferry-proto.
+    let bundled = exe.parent().and_then(|d| d.parent()).map(|d| d.join("libexec/ferry-proto"));
+    let Some(bundled) = bundled.filter(|d| d.join("run").is_file()) else {
+        let beside = exe.with_file_name("ferry-proto");
+        if !beside.is_file() {
+            return Err(format!("ferry-proto is missing beside {}", exe.display()));
+        }
         return Ok(beside);
-    }
+    };
     let data = std::env::var_os("XDG_DATA_HOME")
         .map(PathBuf::from)
         .or_else(|| std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".local/share")))
         .ok_or("no home directory")?;
-    let dir = data.join("coreferry/bin");
-    let copy = dir.join("ferry-proto");
-    let same = std::fs::read(&copy).ok() == std::fs::read(&beside).ok();
+    let dir = data.join("coreferry/ferry-proto");
+    let same = std::fs::read(dir.join("ferry-proto")).ok() == std::fs::read(bundled.join("ferry-proto")).ok()
+        && dir.join("run").is_file();
     if !same {
-        std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
-        let tmp = dir.join("ferry-proto.new");
-        std::fs::copy(&beside, &tmp).map_err(|e| e.to_string())?;
-        std::fs::rename(&tmp, &copy).map_err(|e| e.to_string())?;
+        let tmp = data.join("coreferry/ferry-proto.new");
+        let _ = std::fs::remove_dir_all(&tmp);
+        copy_dir(&bundled, &tmp).map_err(|e| format!("copying ferry-proto: {e}"))?;
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::rename(&tmp, &dir).map_err(|e| e.to_string())?;
+        // The copy of earlier versions, a lone binary.
+        let _ = std::fs::remove_dir_all(data.join("coreferry/bin"));
     }
-    Ok(copy)
+    Ok(dir.join("run"))
+}
+
+fn copy_dir(from: &Path, to: &Path) -> std::io::Result<()> {
+    std::fs::create_dir_all(to)?;
+    for e in std::fs::read_dir(from)? {
+        let e = e?;
+        let dest = to.join(e.file_name());
+        if e.file_type()?.is_dir() {
+            copy_dir(&e.path(), &dest)?;
+        } else {
+            std::fs::copy(e.path(), &dest)?;
+        }
+    }
+    Ok(())
+}
+
+/// This program's binary. In the AppImage it runs through the bundled loader, which is what
+/// `current_exe` names there, so AppRun gives the binary in COREFERRY_EXE.
+pub fn self_exe() -> PathBuf {
+    std::env::var_os("COREFERRY_EXE")
+        .map(PathBuf::from)
+        .or_else(|| std::env::current_exe().ok())
+        .unwrap_or_default()
 }
 
 /// Shows `app` (launching it in the guest where it is not running) in Linux windows of its own.

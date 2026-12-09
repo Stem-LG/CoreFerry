@@ -43,8 +43,8 @@ shown at 4× speed.
 
 ## Install
 
-CoreFerry needs x86-64 Linux with KVM and a Vulkan GPU, a GTK 4 / libadwaita 1.6+ desktop (GNOME),
-and [reims-vgpu](https://github.com/steelbrain/reims-vgpu)'s `reims-ctl`.
+CoreFerry needs x86-64 Linux with KVM and a Vulkan GPU (the AppImage brings its own GTK 4 and
+libadwaita, so any desktop works), and [reims-vgpu](https://github.com/steelbrain/reims-vgpu)'s `reims-ctl`.
 
 **By hand.** Download `CoreFerry-x86_64.AppImage` from the
 [releases](https://github.com/Stem-LG/CoreFerry/releases/latest) and run `./CoreFerry-x86_64.AppImage install`: it
@@ -99,11 +99,13 @@ Screen Recording and Accessibility (`grant.sh`, SIP being off). The VM's host is
 RUNTIME_FROM=~/AppImages/any-type2.AppImage sh scripts/build-appimage.sh   # or APPIMAGE_RUNTIME=runtime-x86_64
 ```
 
-builds `dist/CoreFerry-x86_64.AppImage` (2 MB): `coreferry` and `ferry-proto`, with GTK 4 and
-libadwaita 1.6+ from the system. The AppImage runtime is either a file (`APPIMAGE_RUNTIME`, from
+builds `dist/CoreFerry-x86_64.AppImage` (about 32 MB): `coreferry` and `ferry-proto`, with every
+library they load, glibc included, from the build system (`scripts/bundle-libs.py`), so it runs on
+older distributions too (tested on Ubuntu 22.04). Only the graphics drivers' libraries come from the
+system. The AppImage runtime is either a file (`APPIMAGE_RUNTIME`, from
 AppImage/type2-runtime's releases) or copied out of another type-2 AppImage (`RUNTIME_FROM`), with
 that one's update and signature sections blanked (`scripts/appimage-runtime.py`). Run from an
-AppImage, `coreferry` copies `ferry-proto` to `~/.local/share/coreferry/bin`, as the AppImage's mount
+AppImage, `coreferry` copies `ferry-proto` and its libraries to `~/.local/share/coreferry/ferry-proto`, as the AppImage's mount
 goes when its window closes while the apps it opened live on.
 
 ## Running ferry-proto alone

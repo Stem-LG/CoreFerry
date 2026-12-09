@@ -20,7 +20,7 @@ order. Each one says what it does, so you can tell the user.
 
 CoreFerry needs:
 - x86-64 Linux with **KVM** (`/dev/kvm` usable by the user) and a **Vulkan GPU**;
-- a desktop with **GTK 4** and **libadwaita 1.6 or later** (GNOME 47+, Fedora 41+, Ubuntu 25.04+);
+- a graphical desktop (the AppImage brings its own GTK 4 and libadwaita);
 - `mtools`, `fdisk`, `python3`, OpenSSH (`ssh`, `ssh-keygen`), `curl`;
 - about **80 GB** free in `~/.local/share` for the VM.
 
@@ -47,7 +47,8 @@ or build it:
 
 ```sh
 git clone https://github.com/Stem-LG/CoreFerry CoreFerry && cd CoreFerry
-# needs Rust (rustup.rs), gtk4 and libadwaita development packages, squashfs-tools
+# needs Rust (rustup.rs), gtk4 and libadwaita 1.6+ development packages, squashfs-tools, and an
+# RPM-based system (Fedora) for the bundled libraries' notices
 RUNTIME_FROM=/path/to/any/type-2.AppImage sh scripts/build-appimage.sh
 #   or: APPIMAGE_RUNTIME=/path/to/runtime-x86_64 (github.com/AppImage/type2-runtime/releases)
 ```

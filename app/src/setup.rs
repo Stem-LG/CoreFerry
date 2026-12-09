@@ -120,7 +120,7 @@ fn free_bytes(path: &Path) -> Option<u64> {
 /// CoreFerry's files beside its binary: `../share/coreferry` (installed, AppImage), else the
 /// repository (a build in `target/`).
 pub fn data_dir() -> PathBuf {
-    let exe = std::env::current_exe().unwrap_or_default();
+    let exe = backend::self_exe();
     let installed = exe.parent().and_then(|d| d.parent()).map(|d| d.join("share/coreferry"));
     if let Some(d) = installed.filter(|d| d.is_dir()) {
         return d;

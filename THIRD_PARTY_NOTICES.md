@@ -39,8 +39,12 @@ contain nor link either project.
 - **The guest agent**, prebuilt (`guest/prebuilt/coreferry-guest.tar.gz`): CoreFerry's own code, built
   from `guest/agent/` on macOS with Apple's compilers.
 
-GTK 4, libadwaita, Pango and cairo (LGPL-2.1-or-later and MPL-1.1/LGPL-2.1) are not in the AppImage:
-CoreFerry links the system's own copies dynamically.
+- **Shared libraries**, unmodified, from Fedora's packages, so that the AppImage runs on any
+  distribution: GTK 4, libadwaita, GLib, Pango, cairo, HarfBuzz, glibc, libstdc++ and what they load
+  (LGPL-2.1-or-later and LGPL-3.0, GPL-3.0 with the GCC runtime exception, MIT, BSD, Apache-2.0 and
+  others). `usr/share/coreferry/BUNDLED_LIBRARIES.txt` in the AppImage names each one's package,
+  version, licence and source package; their licence files are beside it in `licenses/`. The
+  graphics drivers (EGL, GL, gbm, drm) stay the system's.
 
 ## macOS
 
@@ -61,5 +65,6 @@ version 3 or later (`LICENSE`). That fits everything it uses:
   above;
 - the AppImage runtime (MIT, with LGPL-2.1 libfuse inside) is a separate program the AppImage starts
   with, aggregated alongside CoreFerry;
-- GTK 4 and libadwaita (LGPL-2.1-or-later), linked dynamically from the system, may be used by GPL
-  programs.
+- the bundled libraries are linked dynamically, unmodified, and stay replaceable (they are files in
+  the AppImage, loaded by path); their licences allow use by GPL-3.0 programs, and their source is
+  named in `BUNDLED_LIBRARIES.txt`.
