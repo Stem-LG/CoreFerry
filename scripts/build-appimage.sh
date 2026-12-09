@@ -75,6 +75,10 @@ cat > "$APPDIR/AppRun" <<'RUN'
 HERE="$(dirname "$(readlink -f "$0")")"
 export XDG_DATA_DIRS="$HERE/usr/share:${XDG_DATA_DIRS:-/usr/local/share:/usr/share}"
 export COREFERRY_EXE="$HERE/usr/bin/coreferry"
+# GTK's software renderer: the bundled GTK with an older system's GPU drivers (Mesa 23 on Ubuntu
+# 22.04, for one) can draw an all-black window, and this one is simple enough to draw on the CPU.
+# GSK_RENDERER=gl or vulkan picks the GPU again.
+export GSK_RENDERER="${GSK_RENDERER:-cairo}"
 # The bundled loader and libraries; programs CoreFerry starts (ssh, systemd-run…) use the system's.
 exec "$HERE/usr/lib/ld-linux-x86-64.so.2" --library-path "$HERE/usr/lib" --argv0 coreferry \
     "$HERE/usr/bin/coreferry" "$@"

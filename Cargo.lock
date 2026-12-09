@@ -104,7 +104,7 @@ dependencies = [
 
 [[package]]
 name = "coreferry"
-version = "0.3.0"
+version = "0.3.1"
 dependencies = [
  "gtk4",
  "libadwaita",
@@ -149,7 +149,7 @@ dependencies = [
 
 [[package]]
 name = "ferry-proto"
-version = "0.3.0"
+version = "0.3.1"
 dependencies = [
  "anyhow",
  "libc",
